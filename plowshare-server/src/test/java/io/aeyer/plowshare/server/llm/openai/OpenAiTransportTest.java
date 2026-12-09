@@ -7,6 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.aeyer.plowshare.protocol.ToolCall;
@@ -17,8 +20,10 @@ import io.aeyer.plowshare.server.llm.dispatch.Completion;
 import io.aeyer.plowshare.server.llm.dispatch.Content;
 import io.aeyer.plowshare.server.llm.dispatch.Deltas;
 import io.aeyer.plowshare.server.llm.dispatch.Embeddings;
+import io.aeyer.plowshare.server.llm.dispatch.InferenceObserver;
 import io.aeyer.plowshare.server.llm.dispatch.JsonSchema;
 import io.aeyer.plowshare.server.llm.dispatch.LlmTransportException;
+import io.aeyer.plowshare.server.llm.dispatch.ReasoningPolicy;
 import io.aeyer.plowshare.server.llm.dispatch.Sampling;
 import io.aeyer.plowshare.server.llm.dispatch.TokenUsage;
 import io.aeyer.plowshare.server.llm.dispatch.ToolChoice;
@@ -28,11 +33,13 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
@@ -2888,6 +2895,114 @@ class OpenAiTransportTest {
         assertTrue(
             took.compareTo(Duration.ofSeconds(20)) < 0,
             "gave up after " + took.toMillis() + "ms, which is not the budget");
+      }
+    }
+  }
+
+  @Test
+  void file_edit_streams_past_four_minutes_until_all_arguments_arrive() throws Exception {
+    Completion result =
+        measuredStream(
+            List.of(
+                toolFragment("{\"path\":\"brief.md\",\"content\":\""),
+                toolFragment("a"),
+                toolFragment("b"),
+                toolFragment("c"),
+                toolFragment("d"),
+                toolFragment("e"),
+                toolFragment("f\"}")));
+    assertEquals("file_edit", result.toolCalls().getFirst().name());
+    assertEquals(
+        "{\"path\":\"brief.md\",\"content\":\"abcdef\"}",
+        result.toolCalls().getFirst().arguments());
+  }
+
+  @Test
+  void thinking_and_empty_tool_metadata_cannot_renew_output_time() {
+    LlmTransportException failure =
+        assertThrows(
+            LlmTransportException.class,
+            () ->
+                measuredStream(
+                    List.of(
+                        Map.of("content", "Starting"),
+                        toolFragment(""),
+                        Map.of("reasoning_content", "more thinking"))));
+    assertTrue(failure.timedOut());
+    assertTrue(
+        failure.getMessage().contains("no answer text or tool arguments"), failure.getMessage());
+  }
+
+  @Test
+  void continuous_output_still_has_a_hard_ceiling() {
+    List<Map<String, Object>> deltas = new ArrayList<>();
+    for (int i = 0; i < 15; i++) deltas.add(Map.of("content", "more"));
+    LlmTransportException failure =
+        assertThrows(LlmTransportException.class, () -> measuredStream(deltas));
+    assertTrue(failure.getMessage().contains("max-stream-duration"), failure.getMessage());
+  }
+
+  private static Map<String, Object> toolFragment(String arguments) {
+    return Map.of(
+        "tool_calls",
+        List.of(
+            Map.of(
+                "index",
+                0,
+                "id",
+                "call-1",
+                "function",
+                Map.of("name", "file_edit", "arguments", arguments))));
+  }
+
+  /**
+   * Each observed SSE output advances the monotonic clock 45 seconds, including on the HTTP reader.
+   */
+  private Completion measuredStream(List<Map<String, Object>> deltas) throws Exception {
+    ObjectMapper mapper = new ObjectMapper();
+    StringBuilder body = new StringBuilder();
+    for (var delta : deltas) {
+      body.append("data: ")
+          .append(mapper.writeValueAsString(Map.of("choices", List.of(Map.of("delta", delta)))))
+          .append("\n\n");
+    }
+    body.append(
+        "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\ndata: [DONE]\n\n");
+    AtomicLong clock = new AtomicLong();
+    InferenceObserver observer = mock(InferenceObserver.class);
+    InferenceObserver.Attempt attempt = mock(InferenceObserver.Attempt.class);
+    when(observer.attempt()).thenReturn(attempt);
+    doAnswer(
+            call -> {
+              clock.addAndGet(Duration.ofSeconds(45).toNanos());
+              return null;
+            })
+        .when(attempt)
+        .output();
+    try (MockWebServer server = new MockWebServer()) {
+      server.enqueue(sse(body.toString()));
+      server.start();
+      PoolProperties props = poolAt(server.url("/v1").toString());
+      props.setStreamingTimeout(Duration.ofMinutes(1));
+      props.setMaxStreamDuration(Duration.ofMinutes(10));
+      ReasoningPolicy policy =
+          new ReasoningPolicy(
+              32, Duration.ofMinutes(2), Duration.ofMinutes(4), 32, 3, Optional.empty(), 0);
+      try (OpenAiTransport transport =
+          new OpenAiTransport(props, mapper, OpenAiTransport.Dialect.VLLM, clock::get)) {
+        return transport.stream(
+            "model",
+            ChatMessage.conversation(null, "write brief"),
+            Sampling.NONE
+                .withMaxTokens(8192)
+                .withReasoningEffort(Sampling.Effort.MEDIUM)
+                .withReasoning(policy),
+            List.of(),
+            Deltas.DISCARDING,
+            () -> false,
+            null,
+            observer,
+            null);
       }
     }
   }

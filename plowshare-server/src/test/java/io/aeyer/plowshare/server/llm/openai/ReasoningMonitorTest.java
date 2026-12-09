@@ -48,6 +48,17 @@ class ReasoningMonitorTest {
   }
 
   @Test
+  void tool_name_alone_does_not_disable_loop_detection_or_allow_recovery() {
+    ReasoningMonitor monitor = new ReasoningMonitor(policy(), () -> 1);
+    monitor.toolFragment("");
+    var stopped =
+        assertThrows(
+            ReasoningStoppedException.class,
+            () -> monitor.thought("This repeats a reasonably long sentence. ".repeat(100)));
+    assertEquals(Optional.empty(), stopped.policy().recoveryEffort());
+  }
+
+  @Test
   void anyAnswerOrToolFragmentDisablesReasoningOnlyRecovery() {
     AtomicLong clock = new AtomicLong(1);
     ReasoningMonitor monitor = new ReasoningMonitor(policy(), clock::get);

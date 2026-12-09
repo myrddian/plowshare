@@ -22,6 +22,7 @@ import io.aeyer.plowshare.server.llm.dispatch.LlmException;
 import io.aeyer.plowshare.server.llm.dispatch.LlmPool;
 import io.aeyer.plowshare.server.llm.dispatch.LlmSaturatedException;
 import io.aeyer.plowshare.server.llm.dispatch.LlmTransport;
+import io.aeyer.plowshare.server.llm.dispatch.LlmTransportException;
 import io.aeyer.plowshare.server.llm.dispatch.NoOpTokenLedger;
 import io.aeyer.plowshare.server.llm.dispatch.Sampling;
 import io.aeyer.plowshare.server.llm.dispatch.TokenUsage;
@@ -1475,7 +1476,7 @@ class DelegationTest {
                         call("c2", AgentRegistry.AGENT_RUN, delegate("helper", "go"))))
             .then(
                 () -> {
-                  throw new LlmException("the endpoint refused the connection");
+                  throw LlmTransportException.timedOut("grandchild generation timed out", null);
                 })
             .then(() -> answer("middle finished other work"))
             .thenAlways(() -> answer("parent finished other work"));

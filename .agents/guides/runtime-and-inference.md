@@ -71,6 +71,9 @@ the existing conversation continuation boundary, preserving completed tool resul
 and current authority; it never automatically repeats an uncertain effect. A
 delegate can publish authorized thinking on its parent's preview channel without
 replacing the parent's answer, progress counters or terminal lifecycle.
+A plain model-call exception or transport failure inside a tool reaches the parent as a
+failed tool result through the ordinary post-call authority and disclosure checks.
+Specialized failures such as security refusals retain their owning policy.
 Ordinary delegated `UNAVAILABLE`/`SUB_AGENT_FAILED` outcomes are failure tool
 results, not fatal parent exceptions. `agent_run` can explicitly retry its own
 retained child by conversation, checking the original task/images, home, callee
@@ -98,7 +101,10 @@ an admission-time deadline; `ReasoningMonitor` holds only a bounded suffix per s
 `JobRuntime` owns the one recovery per activation through ordinary budget/authority admission.
 The transport never retries a generated reasoning failure. Completed tool results survive;
 partial output remains diagnostic, and any answer/tool fragment disables reasoning-only recovery.
-The same completion deadline covers scheduling, provider queueing and both generations.
+The profile deadline covers scheduling, provider queueing and reasoning recovery until
+streamed answer text or tool arguments arrive. After that, only nonempty answer text
+or arguments renew the output inactivity window. The operation's absolute ceiling
+still bounds the stream. Failed fragments stay in protected Trajectory diagnostics.
 Unconfigured providers/profiles keep their behavior; unsupported reasoning limits fail clearly.
 See [model profiles](../../docs/model-profiles.md#vllm-thinking-budgets-and-reasoning-recovery)
 and [ADR 0075](../../docs/decisions/0075-bounded-reasoning-recovery.md).
