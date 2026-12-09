@@ -6,7 +6,7 @@ import java.util.function.LongSupplier;
 
 /** Bounded, per-attempt reasoning guard; never classifies a partial tool call as safe to retry. */
 final class ReasoningMonitor {
-  private final ReasoningPolicy policy;
+  private ReasoningPolicy policy;
   private final LongSupplier clock;
   private final StringBuilder tail = new StringBuilder();
   private long firstThought;
@@ -16,6 +16,12 @@ final class ReasoningMonitor {
   ReasoningMonitor(ReasoningPolicy policy, LongSupplier clock) {
     this.policy = policy;
     this.clock = clock;
+  }
+
+  /** Metadata can preclude replay before the first arguments establish productive output. */
+  void toolFragment(String arguments) {
+    if (!arguments.isEmpty()) progress();
+    else if (policy.recoveryEffort().isPresent()) policy = policy.withoutRecovery();
   }
 
   void progress() {

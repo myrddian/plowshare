@@ -41,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import okhttp3.ConnectionPool;
 import okhttp3.Dispatcher;
 import okhttp3.HttpUrl;
@@ -194,6 +195,7 @@ public final class OpenAiTransport implements LlmTransport, WebSocketOpener {
   }
 
   private final Dialect dialect;
+  private final LongSupplier streamClock;
 
   /**
    * Three clients because a read timeout is immutable on an OkHttp client and the three calls do
@@ -209,6 +211,12 @@ public final class OpenAiTransport implements LlmTransport, WebSocketOpener {
   }
 
   public OpenAiTransport(PoolProperties props, ObjectMapper mapper, Dialect dialect) {
+    this(props, mapper, dialect, System::nanoTime);
+  }
+
+  OpenAiTransport(
+      PoolProperties props, ObjectMapper mapper, Dialect dialect, LongSupplier streamClock) {
+    this.streamClock = streamClock;
     this.dialect = dialect;
     this.props = props;
     this.mapper = mapper;
@@ -736,11 +744,13 @@ public final class OpenAiTransport implements LlmTransport, WebSocketOpener {
       Duration timeout) {
     ReasoningPolicy policy =
         dialect == Dialect.VLLM
-            ? sampling.reasoning().map(value -> value.admitted(System.nanoTime())).orElse(null)
+            ? sampling
+                .reasoning()
+                .map(value -> value.admitted(streamClock.getAsLong()))
+                .orElse(null)
             : null;
     if (policy != null) {
       sampling = sampling.withReasoning(policy);
-      timeout = reasoningTimeout(policy, timeout);
     }
     String apiKey = apiKeySnapshot();
     Request request =
@@ -777,29 +787,32 @@ public final class OpenAiTransport implements LlmTransport, WebSocketOpener {
       ReasoningPolicy policy) {
     Duration budget = timeout == null ? props.getMaxStreamDuration() : timeout;
     String budgetKey = timeout == null ? "max-stream-duration" : "configured completion deadline";
-    long deadline = System.nanoTime() + budget.toNanos();
-    if (policy != null && policy.deadlineNanos() - deadline < 0) deadline = policy.deadlineNanos();
+    long hardDeadline = streamClock.getAsLong() + budget.toNanos();
+    long initial = hardDeadline;
+    if (policy != null && policy.deadlineNanos() - initial < 0) initial = policy.deadlineNanos();
+    StreamDeadline deadline =
+        new StreamDeadline(initial, hardDeadline, props.getStreamingTimeout(), policy != null);
     LlmTransportException first = null;
     for (int number = 1; number <= 2; number++) {
       if (abandoned.getAsBoolean()) throw new CallerAbandonedException(props.getName());
-      if (deadline - System.nanoTime() <= 0)
+      if (deadline.remaining(streamClock.getAsLong()) <= 0)
         throw LlmTransportException.timedOut(
-            prefix() + "streaming chat failed: " + overran(budget, budgetKey), first);
+            prefix() + "streaming chat failed: " + deadline.expiry(budget, budgetKey), first);
       StreamConnectionAttempt connection = new StreamConnectionAttempt();
       // Prevent the first POST from finding a stale reused socket after delivery has started.
       // No idle sockets are retained, even if cancellation releases one after this scope.
       ConnectionPool fresh = new ConnectionPool(0, 1, TimeUnit.SECONDS);
       OkHttpClient.Builder client =
-          observedHttp(withTimeout(streamingHttp, timeout), observer)
+          observedHttp(withTimeout(streamingHttp, policy == null ? timeout : budget), observer)
               .newBuilder()
               .addNetworkInterceptor(connection::exchange)
               .connectionPool(fresh);
       InferenceObserver.Attempt attempt = observer.attempt();
       try {
         if (abandoned.getAsBoolean()) throw new CallerAbandonedException(props.getName());
-        if (deadline - System.nanoTime() <= 0)
+        if (deadline.remaining(streamClock.getAsLong()) <= 0)
           throw LlmTransportException.timedOut(
-              prefix() + "streaming chat failed: " + overran(budget, budgetKey), first);
+              prefix() + "streaming chat failed: " + deadline.expiry(budget, budgetKey), first);
         Completion completion =
             consumeStream(
                 connection.request(request),
@@ -834,6 +847,42 @@ public final class OpenAiTransport implements LlmTransport, WebSocketOpener {
       }
     }
     throw new IllegalStateException("stream recovery exhausted without an outcome");
+  }
+
+  /**
+   * The SSE reader alone advances output time. The polling worker also checks it during silence.
+   */
+  private static final class StreamDeadline {
+    private final long initial;
+    private final long hard;
+    private final Duration idle;
+    private final boolean monitorOutput;
+    private volatile Long lastOutput;
+
+    StreamDeadline(long initial, long hard, Duration idle, boolean monitorOutput) {
+      this.initial = initial;
+      this.hard = hard;
+      this.idle = idle;
+      this.monitorOutput = monitorOutput;
+    }
+
+    void output(long now) {
+      if (monitorOutput) lastOutput = now;
+    }
+
+    long remaining(long now) {
+      Long last = lastOutput;
+      return last == null ? initial - now : Math.min(hard - now, idle.toNanos() - (now - last));
+    }
+
+    String expiry(Duration budget, String key) {
+      Long last = lastOutput;
+      if (last == null && initial != hard)
+        return "the configured completion deadline expired before answer text or tool arguments";
+      if (last != null && hard - last > idle.toNanos())
+        return "no answer text or tool arguments arrived for " + idle.toMillis() + "ms";
+      return overran(budget, key);
+    }
   }
 
   private static LlmTransportException streamFailure(
@@ -872,14 +921,10 @@ public final class OpenAiTransport implements LlmTransport, WebSocketOpener {
       InferenceObserver.Attempt attempt,
       Duration budget,
       String budgetKey,
-      long deadline,
+      StreamDeadline deadline,
       ReasoningPolicy policy) {
     ReasoningMonitor reasoningMonitor =
-        policy == null ? null : new ReasoningMonitor(policy, System::nanoTime);
-    // Wall clock, fixed before the call starts, and the only total bound a
-    // stream has. nanoTime and not currentTimeMillis, so a clock step cannot
-    // extend or collapse it.
-
+        policy == null ? null : new ReasoningMonitor(policy, streamClock);
     // Each element is a String delta, a Failure, DONE_MARKER or CLOSED_MARKER.
     BlockingQueue<Object> events = new LinkedBlockingQueue<>();
     // Exactly one terminal event reaches the queue: onClosed fires after a
@@ -930,32 +975,15 @@ public final class OpenAiTransport implements LlmTransport, WebSocketOpener {
 
           @Override
           public void onEvent(EventSource source, String id, String type, String data) {
-            if ("[DONE]".equals(data)) {
-              terminate(events, terminated, DONE_MARKER);
+            long received = streamClock.getAsLong();
+            if (deadline.remaining(received) <= 0) {
+              terminate(
+                  events, terminated, new Failure(deadline.expiry(budget, budgetKey), null, true));
+              source.cancel();
               return;
             }
-            // Both caps live here rather than in the consumer because this
-            // is the only side that can stop the endpoint. Failing on the
-            // consumer alone would abandon the call and leave the box
-            // generating into a socket nobody reads, still holding an
-            // inference slot on the host — the outage this exists to
-            // prevent, moved one hop away.
-            //
-            // Deleting this check leaves the suite green, because the
-            // consumer's poll bound below fires on the same deadline and
-            // reports the same thing. The two mask each other from outside
-            // and no test in this file can separate them: what distinguishes
-            // them is whether the endpoint is told to stop, which is not
-            // observable through a MockWebServer without counting sockets.
-            // Per the slice's own lesson that is evidence about the tests. The
-            // argument is one-directional and has to live here because no
-            // test can carry it — the consumer bound alone is not sufficient
-            // (it abandons rather than cancels) and this check alone is not
-            // sufficient either (onEvent never runs for a heartbeat-only
-            // stream). Neither is redundant.
-            if (System.nanoTime() - deadline >= 0) {
-              terminate(events, terminated, new Failure(overran(budget, budgetKey), null, true));
-              source.cancel();
+            if ("[DONE]".equals(data)) {
+              terminate(events, terminated, DONE_MARKER);
               return;
             }
             // Asked once per chunk, and before the chunk is parsed: a caller
@@ -1026,16 +1054,17 @@ public final class OpenAiTransport implements LlmTransport, WebSocketOpener {
             // characters it absorbed, so that arguments count against the
             // runaway cap like everything else the box generated.
             int arguments = drafts.accept(delta);
+            String token = delta.path("content").asText("");
+            if (arguments > 0 || !token.isEmpty()) deadline.output(received);
             for (JsonNode fragment : delta.path("tool_calls")) {
               JsonNode function = fragment.path("function");
               events.add(
                   new ToolFragment(
                       fragment.path("index").asInt(0),
                       function.path("name").asText(""),
-                      function.path("arguments").asText("")));
+                      arguments(function.path("arguments"))));
             }
 
-            String token = delta.path("content").asText("");
             if (thought > 0
                 || arguments > 0
                 || !token.isEmpty()
@@ -1129,7 +1158,7 @@ public final class OpenAiTransport implements LlmTransport, WebSocketOpener {
         // legitimate while a model is still processing a long prompt, and
         // a per-event bound near streamingTimeout would fail those calls
         // for being slow to first token.
-        long remaining = deadline - System.nanoTime();
+        long remaining = deadline.remaining(streamClock.getAsLong());
         if (abandoned.getAsBoolean()) {
           throw new CallerAbandonedException(props.getName());
         }
@@ -1139,12 +1168,12 @@ public final class OpenAiTransport implements LlmTransport, WebSocketOpener {
                 ? null
                 : events.poll(
                     Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(50)), TimeUnit.NANOSECONDS);
-        if (event == null && deadline - System.nanoTime() > 0) {
+        if (event == null && deadline.remaining(streamClock.getAsLong()) > 0) {
           continue;
         }
         if (event == null) {
           throw LlmTransportException.timedOut(
-              prefix() + "streaming chat failed: " + overran(budget, budgetKey), null);
+              prefix() + "streaming chat failed: " + deadline.expiry(budget, budgetKey), null);
         }
         if (event instanceof Thought reasoning) {
           // Never appended to `content`: reasoning is not the answer,
@@ -1153,7 +1182,7 @@ public final class OpenAiTransport implements LlmTransport, WebSocketOpener {
           sink.thought(reasoning.text());
           if (reasoningMonitor != null) reasoningMonitor.thought(reasoning.text());
         } else if (event instanceof ToolFragment fragment) {
-          if (reasoningMonitor != null) reasoningMonitor.progress();
+          if (reasoningMonitor != null) reasoningMonitor.toolFragment(fragment.arguments());
           sink.toolCall(fragment.index(), fragment.name(), fragment.arguments());
         } else if (event instanceof String delta) {
           if (reasoningMonitor != null) reasoningMonitor.progress();

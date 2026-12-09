@@ -164,16 +164,20 @@ See [vLLM thinking budget control](https://docs.vllm.ai/en/latest/features/reaso
 
 `reasoning_seconds` starts at the first reasoning delta and also bounds a stream
 that goes quiet after reasoning starts. It applies only while neither answer text
-nor a tool-call fragment has been observed. The repetition detector compares a
-bounded suffix for repeated text periods of 32 through the configured window size,
+nor tool-argument content has been observed. A tool name alone precludes recovery.
+The repetition detector compares a bounded suffix for repeated text periods of 32 through the configured window size,
 across delta boundaries. The window is 32..512 characters and repeats is 3..8;
 defaults are 256 and 4. It detects verbatim repetition, not whether novel reasoning
 is useful. Legitimate repeated material can trigger it; both controls are opt-in.
 
-`completion_seconds` is one finite budget for the original generation and its
-optional recovery, admitted before scheduling/queueing. It must exceed
-`reasoning_seconds` and cannot exceed one day. Existing shorter provider limits
-still apply. Expiry prevents another call, rather than refreshing the deadline.
+For a streamed vLLM call, `completion_seconds` bounds the wait for productive
+output across scheduling, pool admission and any reasoning recovery. It must
+exceed `reasoning_seconds` and cannot exceed one day. Once nonempty answer text
+or tool arguments arrive, each such fragment renews the pool's
+`streaming-timeout` inactivity window. Thoughts, SSE heartbeats, empty fragments
+and tool names cannot renew it. The transport still enforces its independent
+whole-call ceiling (the operation timeout when supplied, otherwise the pool's
+`max-stream-duration`). Blocking calls retain their original completion budget.
 The host deadline and detector settings are never sent in the request body.
 
 Omit `recovery_effort` to stop without recovery. When present, it must be `low` or

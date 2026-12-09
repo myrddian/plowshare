@@ -5131,6 +5131,7 @@ public final class JobRuntime {
                   // Internal grants come from the admitted definition. External provider proxies
                   // recheck their additional authority inside run, alongside tool-owned access
                   // checks.
+                  boolean downstreamModelFailed = false;
                   var file = directFileMutation(tool, wanted.name());
                   if (file != null && transcript.conversationId() != null) {
                     try {
@@ -5162,32 +5163,52 @@ public final class JobRuntime {
                                 preTool.arguments(), home, usage, directEffects),
                             wanted.name());
                     directEffects.settleBeforeDispatch();
-                  } else if (tool instanceof AgentTool.ContentTool typed
-                      && typed.typedResults(home)) {
-                    AgentTool.Result returned =
-                        typed.runResult(
-                            preTool.arguments(), home, usageFor(transcript, definition, steps));
-                    fileWindow = returned.fileWindow();
-                    fileReadCodeHint = returned.fileReadCodeHint();
-                    result =
-                        fileWindow == null
-                            ? usable(returned.text(), wanted.name())
-                            : returned.text();
-                    observation =
-                        returned.observation() == null
-                            ? null
-                            : returned.observation().afterHook(false);
                   } else {
-                    result =
-                        usable(
-                            transcript.usage().status()
-                                    == UsageAttribution.Status.LEGACY_UNATTRIBUTED
-                                ? tool.run(preTool.arguments(), home)
-                                : tool.run(
-                                    preTool.arguments(),
-                                    home,
-                                    usageFor(transcript, definition, steps)),
-                            wanted.name());
+                    try {
+                      if (tool instanceof AgentTool.ContentTool typed && typed.typedResults(home)) {
+                        AgentTool.Result returned =
+                            typed.runResult(
+                                preTool.arguments(), home, usageFor(transcript, definition, steps));
+                        fileWindow = returned.fileWindow();
+                        fileReadCodeHint = returned.fileReadCodeHint();
+                        result =
+                            fileWindow == null
+                                ? usable(returned.text(), wanted.name())
+                                : returned.text();
+                        observation =
+                            returned.observation() == null
+                                ? null
+                                : returned.observation().afterHook(false);
+                      } else {
+                        result =
+                            usable(
+                                transcript.usage().status()
+                                        == UsageAttribution.Status.LEGACY_UNATTRIBUTED
+                                    ? tool.run(preTool.arguments(), home)
+                                    : tool.run(
+                                        preTool.arguments(),
+                                        home,
+                                        usageFor(transcript, definition, steps)),
+                                wanted.name());
+                      }
+                    } catch (LlmException downstream) {
+                      // Only generic model-call and transport failures belong to the callee here.
+                      // Specialized failures (including security refusals) keep their own policy.
+                      if (downstream.getClass() != LlmException.class
+                          && !(downstream instanceof LlmTransportException)) throw downstream;
+                      boolean timedOut =
+                          downstream instanceof LlmTransportException transport
+                              && transport.timedOut();
+                      // This generation belongs to the callee. Preserve the parent's admission
+                      // and run the usual post-call authority and disclosure checks on the result.
+                      failures.report(FailureReporter.Source.RUNTIME, downstream);
+                      downstreamModelFailed = true;
+                      result =
+                          "The model call inside '"
+                              + wanted.name()
+                              + (timedOut ? "' timed out." : "' failed.")
+                              + " Check any earlier effects before retrying.";
+                    }
                   }
                   String providerText = result;
                   // The after-tool check is a disclosure gate: it decides whether the
@@ -5250,7 +5271,8 @@ public final class JobRuntime {
                     Outcome.Ending delegate =
                         tool instanceof AgentRunTool runner ? runner.returned() : null;
                     told =
-                        withheldWindow
+                        downstreamModelFailed
+                                || withheldWindow
                                 || withheld(postTool)
                                 || (tool instanceof WebToolSecurity.Bound web && web.withheld())
                             ? ToolLines.ERROR
@@ -6949,8 +6971,9 @@ public final class JobRuntime {
    *
    * <p>Two families, named rather than caught by a wide clause. {@link EmbeddingException} is a
    * dead embedding endpoint arriving through {@code memory_recall}, which {@code MemoryTools}
-   * deliberately does not catch; {@link LlmException} is a model endpoint a tool reached on its
-   * own. Everything else — including {@code ArchiveException}, which is documented as "the caller
+   * deliberately does not catch. The tool invocation boundary handles plain model-call and
+   * transport failures first. Remaining {@link LlmException} instances retain their fatal policy.
+   * Everything else — including {@code ArchiveException}, which is documented as "the caller
    * believed something about the archive's contents and was wrong" — is a tool result, because that
    * is a mistake a model can correct.
    *

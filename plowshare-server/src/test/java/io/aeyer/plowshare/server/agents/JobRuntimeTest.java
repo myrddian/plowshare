@@ -94,6 +94,7 @@ import io.aeyer.plowshare.server.personal.PersonalSpaces;
 import io.aeyer.plowshare.server.reads.ReadFailedException;
 import io.aeyer.plowshare.server.reads.ReadUnavailableException;
 import io.aeyer.plowshare.server.security.ChatFiltering;
+import io.aeyer.plowshare.server.security.LocalTextFilter.InjectionRefusal;
 import io.aeyer.plowshare.server.telemetry.FailureReporter;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -7330,32 +7331,78 @@ class JobRuntimeTest {
         toolResults(transport, 1).contains("no tools on this run"), toolResults(transport, 1));
   }
 
-  /**
-   * The other half of {@link JobRuntime}'s dependency-failure test.
-   *
-   * <p>A tool that reaches a model of its own — which is what an {@code agent_run} tool does —
-   * raises {@code LlmException}, not {@code EmbeddingException}. Both belong on the ending side,
-   * and a check narrowed to either one alone would still pass the other's test.
-   */
-  @Test
-  void a_model_endpoint_a_tool_reached_itself_also_ends_the_run() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void downstream_model_or_transport_failure_returns_to_the_parent(boolean transportFailure)
+      throws Exception {
+    var failure =
+        transportFailure
+            ? new LlmTransportException("private provider detail")
+            : new LlmException("private provider detail");
     Scripted transport =
         new Scripted()
             .then(() -> asking("looking", call("c1", "probe_read", "{}")))
-            .thenAlways(() -> answer("this must never be reached"));
+            .then(() -> answer("recovered"));
     JobRuntime runtime =
         runtimeOver(
             transport,
             new Probe(
                 "probe_read",
                 args -> {
-                  throw new LlmException("pool 'other' could not be reached");
+                  throw failure;
+                }));
+
+    Outcome outcome = runtime.run(agent("reader"), "go", Home.global(), generous(), null);
+
+    assertEquals(Ending.ANSWERED, outcome.ending());
+    assertEquals("recovered", outcome.text());
+    String result = toolResults(transport, 1);
+    assertTrue(result.contains("model call inside 'probe_read' failed"), result);
+    assertFalse(result.contains("private provider detail"), result);
+    assertEquals(2, outcome.modelCalls());
+  }
+
+  @Test
+  void a_security_refusal_inside_a_tool_still_stops_the_run() throws Exception {
+    var refusal = mock(InjectionRefusal.class);
+    Scripted transport =
+        new Scripted().then(() -> asking("looking", call("c1", "probe_read", "{}")));
+    JobRuntime runtime =
+        runtimeOver(
+            transport,
+            new Probe(
+                "probe_read",
+                args -> {
+                  throw refusal;
                 }));
 
     Outcome outcome = runtime.run(agent("reader"), "go", Home.global(), generous(), null);
 
     assertEquals(Ending.UNAVAILABLE, outcome.ending());
-    assertTrue(outcome.detail().contains("LlmException"), outcome.detail());
+    assertEquals(1, transport.calls().size());
+  }
+
+  @Test
+  void a_downstream_model_timeout_reaches_the_parent_and_it_can_answer() throws Exception {
+    Scripted transport =
+        new Scripted()
+            .then(() -> asking("looking", call("c1", "probe_read", "{}")))
+            .thenAlways(() -> answer("I can finish the other work"));
+    JobRuntime runtime =
+        runtimeOver(
+            transport,
+            new Probe(
+                "probe_read",
+                args -> {
+                  throw LlmTransportException.timedOut("downstream provider timeout", null);
+                }));
+
+    Outcome outcome = runtime.run(agent("reader"), "go", Home.global(), generous(), null);
+
+    assertEquals(Ending.ANSWERED, outcome.ending());
+    assertEquals("I can finish the other work", outcome.text());
+    assertTrue(toolResults(transport, 1).contains("model call inside 'probe_read' timed out"));
+    assertEquals(2, outcome.modelCalls());
   }
 
   /**
