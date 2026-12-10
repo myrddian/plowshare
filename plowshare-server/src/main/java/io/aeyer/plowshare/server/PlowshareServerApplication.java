@@ -2,7 +2,9 @@ package io.aeyer.plowshare.server;
 
 import io.aeyer.plowshare.server.agents.JobsProperties;
 import io.aeyer.plowshare.server.api.ConversationsProperties;
+import io.aeyer.plowshare.server.data.DataLayout;
 import io.aeyer.plowshare.server.llm.LlmProperties;
+import java.nio.file.Path;
 import java.util.Map;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -39,6 +41,14 @@ public class PlowshareServerApplication {
    * Starts the configured server without choosing deployment origins, credentials or directories.
    */
   public static void main(String[] args) {
+    if (args.length > 0 && args[0].equals("--initialize-data-layout")) {
+      if (args.length != 2 || !Path.of(args[1]).isAbsolute()) {
+        throw new IllegalArgumentException("--initialize-data-layout requires one absolute path");
+      }
+      // The container must establish ownership of a fresh volume before writing its registry.
+      new DataLayout(Path.of(args[1])).initialise();
+      return;
+    }
     SpringApplication application = new SpringApplication(PlowshareServerApplication.class);
     // Setup mode is a lifecycle default. Deployment paths and addresses are always explicit.
     application.setDefaultProperties(Map.of("plowshare.auth.first-run-setup", true));
