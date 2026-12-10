@@ -2,14 +2,16 @@ package io.aeyer.plowshare.server.union;
 
 import io.aeyer.plowshare.server.files.SessionCloseListener;
 import io.aeyer.plowshare.server.files.WorkspaceRefusedException;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayDeque;
-import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -28,7 +30,7 @@ import org.slf4j.LoggerFactory;
  *   <li>{@code SYNCING} — a client sent {@code union.begin}. The tree is committed, mirror writes
  *       wait, a push is admitted.
  *   <li>{@code LIVE} — that client sent {@code union.ready}. Agents use its live files; a push is
- *       admitted; mirror writes are refused.
+ *       admitted. Ordinary mirror writes are refused; Personal writes commit on the server.
  * </ul>
  *
  * <p>One lock for every project: holding it through a checkout blocks other projects' mirror writes
@@ -43,7 +45,8 @@ import org.slf4j.LoggerFactory;
  * could land on the tree in the gap between the push landing and {@link #pushed} resetting the tree
  * to it, or {@link #pushed} could reset a tree a write had just changed underneath it. So a receive
  * in flight holds off {@link #write} and {@link #runEnded} the same way {@code SYNCING} does, for
- * up to {@link #syncPatience} past its own admission, whatever the claim itself is doing meanwhile.
+ * the lifetime of the physical receive, whatever the claim itself is doing meanwhile. Only one
+ * receive may update a hub at a time, so its post-receive checkout cannot roll back a later push.
  *
  * <h2>Why {@link #advanced} is called through an outbox, never inline</h2>
  *
@@ -83,7 +86,7 @@ public final class UnionGate implements SessionCloseListener {
   private final ReentrantLock lock = new ReentrantLock();
   private final Condition settled = lock.newCondition();
   private final Map<String, Held> held = new HashMap<>();
-  private final Map<String, Deque<Instant>> pushesInFlight = new HashMap<>();
+  private final Set<String> pushesInFlight = new HashSet<>();
   private final ConcurrentLinkedQueue<UnionAdvanced> outbox = new ConcurrentLinkedQueue<>();
   private final ReentrantLock emitting = new ReentrantLock();
 
@@ -121,9 +124,8 @@ public final class UnionGate implements SessionCloseListener {
 
   /**
    * Whether the git servlet may start receiving a push for {@code project} — {@code false} while
-   * {@code OFFLINE}. A {@code true} answer records a receive in flight; the caller must eventually
-   * call {@link #pushEnded}, win or lose, or the mark is dropped on its own after {@link
-   * #syncPatience}.
+   * {@code OFFLINE} or another receive owns the hub. The receiver must call {@link #pushEnded} when
+   * it physically settles, including on failure.
    */
   public boolean admitPush(String project) {
     lock.lock();
@@ -131,8 +133,7 @@ public final class UnionGate implements SessionCloseListener {
       if (current(project).state() == State.OFFLINE) {
         return false;
       }
-      pushesInFlight.computeIfAbsent(project, ignored -> new ArrayDeque<>()).addLast(clock.get());
-      return true;
+      return pushesInFlight.add(project);
     } finally {
       lock.unlock();
     }
@@ -142,13 +143,7 @@ public final class UnionGate implements SessionCloseListener {
   public void pushEnded(String project) {
     lock.lock();
     try {
-      Deque<Instant> inFlight = pushesInFlight.get(project);
-      if (inFlight != null) {
-        inFlight.pollFirst();
-        if (inFlight.isEmpty()) {
-          pushesInFlight.remove(project);
-        }
-      }
+      pushesInFlight.remove(project);
       settled.signalAll();
     } finally {
       lock.unlock();
@@ -165,7 +160,7 @@ public final class UnionGate implements SessionCloseListener {
     lock.lock();
     try {
       long remaining = writePatience.toNanos();
-      while (hasReceiveInFlight(project)) {
+      while (pushesInFlight.contains(project)) {
         if (remaining <= 0) {
           throw new IllegalStateException(
               "project '"
@@ -241,6 +236,12 @@ public final class UnionGate implements SessionCloseListener {
                 + "' is not syncing with this"
                 + " session; send union.begin first");
       }
+      // The JGit receiver updates main outside this lock. A simultaneous hard reset could move
+      // that ref back between its update and the receiver's checkout.
+      if (pushesInFlight.contains(project)) {
+        throw new IllegalStateException(
+            "project '" + project + "' is receiving a push; retry ready after it finishes");
+      }
       Hub hub = hub(project);
       if (!hub.main().map(commit::equals).orElse(false)) {
         throw new IllegalStateException(
@@ -270,13 +271,62 @@ public final class UnionGate implements SessionCloseListener {
   }
 
   public void write(String project, Runnable write) {
+    writeMirror(
+        project,
+        () -> {
+          write.run();
+          return null;
+        });
+  }
+
+  <T> T writeMirror(String project, Supplier<T> change) {
     lock.lock();
+    try {
+      awaitWritable(project);
+      if (current(project).state() == State.LIVE) {
+        throw new WorkspaceRefusedException(
+            "the files of project '"
+                + project
+                + "' are being served live from its machine now; retry and the call will reach them");
+      }
+      return change.get();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * The authoritative Personal workspace lives in the server tree. Acknowledge its mutation only
+   * after committing it to the shared main ref, including the first commit of an empty hub.
+   * Reconnect and receive admission use the same lock, so a client sees the commit or must merge.
+   */
+  <T> T writePersonal(String project, List<Path> paths, Supplier<T> change) {
+    T result;
+    lock.lock();
+    try {
+      awaitWritable(project);
+      Hub hub = hub(project);
+      Optional<String> before = hub.main();
+      if (!before.equals(hub.treeAt())) {
+        throw new WorkspaceRefusedException(
+            "Personal workspace is awaiting a synchronized checkout");
+      }
+      result = change.get();
+      hub.commitPersonalFiles(paths)
+          .ifPresent(after -> outbox.add(new UnionAdvanced(project, before.orElse(null), after)));
+    } finally {
+      lock.unlock();
+    }
+    drain();
+    return result;
+  }
+
+  private void awaitWritable(String project) {
     try {
       long remaining = writePatience.toNanos();
       boolean syncing;
-      boolean receivingPush;
       while ((syncing = current(project).state() == State.SYNCING)
-          | (receivingPush = hasReceiveInFlight(project))) {
+          || pushesInFlight.contains(project)) {
         if (remaining <= 0) {
           throw new WorkspaceRefusedException(
               syncing
@@ -291,26 +341,16 @@ public final class UnionGate implements SessionCloseListener {
         }
         remaining = settled.awaitNanos(remaining);
       }
-      if (current(project).state() == State.LIVE) {
-        throw new WorkspaceRefusedException(
-            "the files of project '"
-                + project
-                + "' are"
-                + " being served live from its machine now; retry and the call will reach them");
-      }
-      write.run();
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       throw new WorkspaceRefusedException("the write to project '" + project + "' was interrupted");
-    } finally {
-      lock.unlock();
     }
   }
 
   public void runEnded(String project, String runId, String agent) {
     lock.lock();
     try {
-      if (current(project).state() != State.OFFLINE || hasReceiveInFlight(project)) {
+      if (current(project).state() != State.OFFLINE || pushesInFlight.contains(project)) {
         return;
       }
       Optional<Hub> hub = hubs.of(project);
@@ -336,7 +376,6 @@ public final class UnionGate implements SessionCloseListener {
     lock.lock();
     try {
       held.remove(project);
-      pushesInFlight.remove(project);
       settled.signalAll();
     } finally {
       lock.unlock();
@@ -365,26 +404,6 @@ public final class UnionGate implements SessionCloseListener {
       return new Held(State.OFFLINE, "", clock.get());
     }
     return now;
-  }
-
-  /**
-   * Whether a push for {@code project} is between {@link #admitPush} and {@link #pushEnded}. A mark
-   * older than {@link #syncPatience} is treated as abandoned and dropped here, the same way an
-   * expired {@code SYNCING} claim is dropped in {@link #current}, so a caller that never calls
-   * {@link #pushEnded} cannot block writes forever.
-   */
-  private boolean hasReceiveInFlight(String project) {
-    Deque<Instant> inFlight = pushesInFlight.get(project);
-    if (inFlight == null) {
-      return false;
-    }
-    Instant now = clock.get();
-    inFlight.removeIf(since -> since.plus(syncPatience).isBefore(now));
-    if (inFlight.isEmpty()) {
-      pushesInFlight.remove(project);
-      return false;
-    }
-    return true;
   }
 
   private Hub hub(String project) {

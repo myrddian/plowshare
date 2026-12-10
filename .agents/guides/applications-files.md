@@ -46,6 +46,10 @@ fallback. Direct filesystem grants are separate from runtime tool admission.
 Preserve canonical containment, symlink/exclusion policy, writable-area fences,
 session/provider availability and command cancellation on both server and client.
 
+Personal file operations always use the account-owned Git tree on the server at
+`/personal`. A client checkout can synchronize files, but its presence cannot
+replace that provider or supply session-tier resources to a Personal run.
+
 Authenticated workspace recovery can bind a new transport session to its original
 logical attachment using a private capability scoped to account, machine, root
 and project. Matching public names alone cannot recover it. Bound file/source

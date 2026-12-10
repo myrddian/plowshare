@@ -1,6 +1,7 @@
 package io.aeyer.plowshare.server.agents;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -8,11 +9,13 @@ import static org.mockito.Mockito.when;
 import io.aeyer.plowshare.protocol.Home;
 import io.aeyer.plowshare.server.archive.ProjectRecord;
 import io.aeyer.plowshare.server.archive.ProjectStore;
+import io.aeyer.plowshare.server.personal.PersonalSpaces;
 import io.aeyer.plowshare.server.session.Presence;
 import io.aeyer.plowshare.server.session.PresenceRegistry;
 import io.aeyer.plowshare.server.session.Role;
 import io.aeyer.plowshare.server.session.SessionRegistry;
 import io.aeyer.plowshare.server.union.UnionRouting;
+import io.aeyer.plowshare.server.union.UnionRouting.MirrorPlace;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
@@ -157,16 +160,50 @@ class ProjectWhereaboutsTest {
 
   @Test
   void a_union_served_by_its_mirror_is_described_as_the_servers_copy() {
-    UnionRouting unions = org.mockito.Mockito.mock(UnionRouting.class);
-    org.mockito.Mockito.when(unions.mirrorPlace("ledger"))
+    UnionRouting unions = mock(UnionRouting.class);
+    when(unions.mirrorPlace("ledger", false))
         .thenReturn(
-            java.util.Optional.of("the server's copy of the files on the machine 'laptop'"));
-    org.mockito.Mockito.when(unions.conflictNote("ledger")).thenReturn("");
+            Optional.of(
+                new MirrorPlace("the server's copy of the files on the machine 'laptop'", "")));
     ProjectWhereabouts mirrored = new ProjectWhereabouts(projects, sessions, presences, unions);
 
     String notice = mirrored.noticeFor(withFiles, Home.of("ledger"), "cnv_1").orElseThrow();
 
     assertTrue(notice.contains("server's copy"), notice);
+  }
+
+  @Test
+  void personal_file_notice_stays_on_the_server_across_checkout_disconnect() {
+    String project = PersonalSpaces.name("alice");
+    var unions = mock(UnionRouting.class);
+    when(projects.personalOwner(project)).thenReturn(Optional.of("alice"));
+    when(unions.mirrorPlace(project, true))
+        .thenReturn(
+            Optional.of(
+                new MirrorPlace("in the server-owned Personal workspace at /personal", "")));
+    var personal = new ProjectWhereabouts(projects, sessions, presences, unions);
+    sessions.attach("checkout", Role.FILE_PROVIDER, new Object());
+    presences.declare(new Presence("checkout", "laptop", "/home/alice/checkout", project));
+
+    String notice = personal.noticeFor(withFiles, Home.of(project), "cnv_personal").orElseThrow();
+    assertTrue(notice.contains("server-owned Personal"), notice);
+    assertTrue(notice.contains(FileTools.ROOTS_NAME), notice);
+    assertFalse(notice.contains("/home/alice/checkout"), notice);
+    presences.withdraw("checkout");
+    assertTrue(personal.noticeFor(withFiles, Home.of(project), "cnv_personal").isEmpty());
+  }
+
+  @Test
+  void missing_personal_storage_is_reported_even_with_a_connected_checkout() {
+    String project = PersonalSpaces.name("alice");
+    when(projects.personalOwner(project)).thenReturn(Optional.of("alice"));
+    sessions.attach("checkout", Role.FILE_PROVIDER, new Object());
+    presences.declare(new Presence("checkout", "laptop", "/home/alice/checkout", project));
+
+    String notice =
+        whereabouts.noticeFor(withFiles, Home.of(project), "cnv_personal").orElseThrow();
+    assertTrue(notice.contains("unavailable"), notice);
+    assertFalse(notice.contains("checkout"), notice);
   }
 
   private void rootedBy(String session, String machine, String root) {

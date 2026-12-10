@@ -38,10 +38,12 @@ import io.aeyer.plowshare.server.files.WorkspaceCodeMap;
 import io.aeyer.plowshare.server.hooks.HookContext;
 import io.aeyer.plowshare.server.hooks.ToolPre;
 import io.aeyer.plowshare.server.images.ImageStore;
+import io.aeyer.plowshare.server.union.Hubs;
 import io.aeyer.plowshare.server.union.MirrorProvider;
 import io.aeyer.plowshare.server.union.UnionGate;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -453,7 +455,12 @@ class ReviewedFileToolTest {
             workspace,
             List.of(),
             root,
-            mock(UnionGate.class),
+            new UnionGate(
+                mock(Hubs.class),
+                ignored -> {},
+                Instant::now,
+                Duration.ofSeconds(1),
+                Duration.ofSeconds(2)),
             List.of(new Grant(Scope.WORKSPACE, Mode.WRITE)),
             Optional.of("owner"));
     var tool = tool(FileTools.EDIT_NAME, new ProviderRouter(at -> List.of(mirror)));

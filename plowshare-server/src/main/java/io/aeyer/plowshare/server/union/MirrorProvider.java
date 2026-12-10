@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -101,29 +102,29 @@ public final class MirrorProvider implements FileProvider, ScopedRuleSource {
 
   @Override
   public List<Path> roots() {
-    return translated(() -> inner.roots().stream().map(this::toWorkspace).toList());
+    return snapshot(() -> inner.roots().stream().map(this::toWorkspace).toList());
   }
 
   @Override
   public Path reviewPath(Path path) {
-    return toWorkspace(inner.reviewPath(toTree(path)));
+    return snapshot(() -> toWorkspace(inner.reviewPath(toTree(path))));
   }
 
   @Override
   public Optional<byte[]> readScopedRule(Path path, int maxBytes) {
     if (!path.normalize().startsWith(workspace))
       throw new WorkspaceRefusedException("Agent rules path leaves the mirror workspace: " + path);
-    return translated(() -> inner.readOptionalSource(toTree(path), maxBytes));
+    return snapshot(() -> inner.readOptionalSource(toTree(path), maxBytes));
   }
 
   @Override
   public Span read(Path path, Window window) {
-    return translated(() -> inner.read(toTree(path), window));
+    return snapshot(() -> inner.read(toTree(path), window));
   }
 
   @Override
   public Span stat(Path path) {
-    return translated(() -> inner.stat(toTree(path)));
+    return snapshot(() -> inner.stat(toTree(path)));
   }
 
   /**
@@ -137,12 +138,12 @@ public final class MirrorProvider implements FileProvider, ScopedRuleSource {
    */
   @Override
   public List<Path> glob(String pattern) {
-    return translated(() -> inner.glob(pattern).stream().map(this::toWorkspace).toList());
+    return snapshot(() -> inner.glob(pattern).stream().map(this::toWorkspace).toList());
   }
 
   @Override
   public Found grep(Needle needle, Path path) {
-    return translated(
+    return snapshot(
         () -> {
           Found found = inner.grep(needle, path == null ? null : toTree(path));
           return new Found(
@@ -161,12 +162,12 @@ public final class MirrorProvider implements FileProvider, ScopedRuleSource {
 
   @Override
   public Changed write(Path path, String content) {
-    return translated(() -> gated(() -> inner.write(toTree(path), content)));
+    return changeFile(path, target -> inner.write(target, content));
   }
 
   @Override
   public Changed create(Path path, String content) {
-    return translated(() -> gated(() -> inner.create(toTree(path), content)));
+    return changeFile(path, target -> inner.create(target, content));
   }
 
   /**
@@ -179,19 +180,26 @@ public final class MirrorProvider implements FileProvider, ScopedRuleSource {
    */
   @Override
   public Changed edit(Path path, String old, String replacement) {
-    return translated(() -> gated(() -> inner.edit(toTree(path), old, replacement)));
+    return changeFile(path, target -> inner.edit(target, old, replacement));
   }
 
   @Override
   public Changed delete(Path path) {
-    return translated(() -> gated(() -> inner.delete(toTree(path))));
+    return changeFile(path, inner::delete);
+  }
+
+  private Changed changeFile(Path path, Function<Path, Changed> change) {
+    return translated(
+        () -> {
+          Path target = toTree(path);
+          return gated(List.of(target), () -> change.apply(target));
+        });
   }
 
   /** The change, made under the project's write gate, and what it reported. */
-  private Changed gated(Supplier<Changed> change) {
-    Changed[] made = new Changed[1];
-    gate.write(project, () -> made[0] = change.get());
-    return made[0];
+  private Changed gated(List<Path> paths, Supplier<Changed> change) {
+    if (personalWorkspace.isPresent()) return gate.writePersonal(project, paths, change);
+    return gate.writeMirror(project, change);
   }
 
   /**
@@ -212,11 +220,25 @@ public final class MirrorProvider implements FileProvider, ScopedRuleSource {
 
   @Override
   public Changed move(Path from, Path to) {
-    return translated(() -> gated(() -> inner.move(toTree(from), toTree(to))));
+    return translated(
+        () -> {
+          Path source = toTree(from);
+          Path destination = toTree(to);
+          return gated(List.of(source, destination), () -> inner.move(source, destination));
+        });
+  }
+
+  /** A checkout can replace many paths. Personal readers observe one side of it at a time. */
+  private <T> T snapshot(Supplier<T> read) {
+    return translated(
+        () -> personalWorkspace.isPresent() ? gate.locked(project, read) : read.get());
   }
 
   private Path toTree(Path path) {
     Path normal = path.normalize();
+    if (personalWorkspace.isPresent() && !normal.startsWith(workspace)) {
+      throw new WorkspaceRefusedException("Path leaves the Personal workspace: " + path);
+    }
     return normal.startsWith(workspace)
         ? tree.resolve(workspace.relativize(normal).toString())
         : normal;

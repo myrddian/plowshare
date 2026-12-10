@@ -16,6 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { syncer, type Syncer } from 'plowshare-client-node/sync/syncer';
+import { preparePersonalStore } from 'plowshare-client-node/personal';
 import type { Outcome } from 'plowshare-client-ts/binding/envelope';
 import { DesktopSync } from './sync.ts';
 import { previewIdentity, syncIdentity } from './sync-shared.ts';
@@ -179,6 +180,88 @@ async function conflict(
   assert.equal(f.hub.conflicts.length, 1);
   await f.desktop.inspect('notes.txt');
 }
+
+await test('a live Personal replica publishes a user-added file and pulls a concurrent server change', async () => {
+  const top = await realpath(await mkdtemp(join(tmpdir(), 'personal-sync-')));
+  const hub = new HubFixture(join(top, 'hub.git'));
+  const project = 'personal:616c696365';
+  const base = 'http://fixture.invalid';
+  const { root } = await preparePersonalStore(base, 'alice', project, top);
+  const server = join(top, 'server');
+  const serverGit = (...args: string[]) => git('-C', server, ...args);
+  const hubGit = (...args: string[]) => git('--git-dir', hub.hub, ...args);
+  const publish = (message: string) => {
+    serverGit('add', '-A');
+    serverGit('commit', '--allow-empty', '-qm', message);
+    serverGit('push', '-q', 'origin', 'main');
+  };
+  const pathAuthor = (path: string) =>
+    hubGit('log', '-1', '--no-merges', '--format=%an', 'main', '--', path);
+  let runtime!: Syncer;
+  const desktop = new DesktopSync(
+    checkedTransport({ ask: hub.ask }).ask,
+    () => {},
+    (options) => {
+      runtime = syncer({
+        ...options,
+        remoteUrl: () => `file://${hub.hub}`,
+        gitVersion: async () => [2, 50],
+      });
+      return runtime;
+    },
+  );
+  try {
+    git('init', '-q', '--bare', '-b', 'main', hub.hub);
+    git('init', '-q', '-b', 'main', server);
+    serverGit('remote', 'add', 'origin', hub.hub);
+    serverGit('config', 'user.name', 'plowshare');
+    serverGit('config', 'user.email', 'server@fixture.invalid');
+    publish('Create empty Personal space');
+    const initial = serverGit('rev-parse', 'HEAD');
+    hub.enabled = true;
+    desktop.attach(
+      { project, machine: 'desktop', root },
+      base,
+      'alice',
+      async () => 'fixture',
+    );
+    await desktop.ready();
+    assert.equal(hubGit('rev-parse', 'main'), initial);
+    assert.equal(hub.state, 'LIVE');
+
+    await mkdir(join(server, 'Out'));
+    const report = join('Out', 'reply.md');
+    await writeFile(join(server, report), 'Draft\n');
+    publish('Create report');
+    await runtime.tick();
+    assert.equal(await readFile(join(root, report), 'utf8'), 'Draft\n');
+
+    await mkdir(join(root, 'In'));
+    await writeFile(join(root, 'In', 'mine.md'), 'From the desktop\n');
+    await writeFile(join(server, report), 'From the server\n');
+    publish('Revise report');
+
+    // A normal filesystem write emits no provider write notification. Run the
+    // periodic reconciliation while the attachment remains LIVE on both sides.
+    await runtime.tick();
+    assert.equal(hubGit('show', 'main:In/mine.md'), 'From the desktop');
+    assert.equal(
+      await readFile(join(root, report), 'utf8'),
+      'From the server\n',
+    );
+    assert.equal(
+      hubGit('ls-tree', '-r', '--name-only', 'main'),
+      'In/mine.md\nOut/reply.md',
+    );
+    assert.equal(pathAuthor('In/mine.md'), 'alice@desktop');
+    assert.equal(pathAuthor('Out/reply.md'), 'plowshare');
+    assert.equal(hub.conflicts.length, 0);
+    assert.equal(hub.state, 'LIVE');
+  } finally {
+    await desktop.close();
+    await rm(top, { recursive: true, force: true });
+  }
+});
 
 await test('server copy lifecycle uses the rooted adapter and idle ticks pull server edits', async () =>
   fixture(async (f) => {

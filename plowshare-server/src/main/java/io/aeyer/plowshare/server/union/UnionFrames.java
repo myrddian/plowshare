@@ -100,6 +100,9 @@ public class UnionFrames implements FrameArea {
   private Outcome enable(Map<String, Object> payload, Asking asking) {
     String project = claimed(payload, asking, FrameTypes.UNION_ENABLE);
     UnionStore.Union union = union(project);
+    if (project.startsWith("personal:") && !union.enabled()) {
+      throw new CallerFault("Personal space must be provisioned on the server before syncing");
+    }
     if (union.workspace() == null || !union.workspace().startsWith("/")) {
       throw new CallerFault(
           "unions need a POSIX workspace path in this version; '"

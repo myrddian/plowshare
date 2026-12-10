@@ -177,20 +177,21 @@ class WorkspaceRunsTest {
     var disconnected = new CountDownLatch(1);
     var continued = new AtomicInteger();
     var finished = new CompletableFuture<Void>();
-    Thread.ofVirtual()
-        .start(
-            () -> {
-              try (var scope = enter()) {
-                runs.requires("files");
-                ready.countDown();
-                disconnected.await();
-                runs.boundary();
-                continued.incrementAndGet();
-                finished.complete(null);
-              } catch (Throwable failed) {
-                finished.completeExceptionally(failed);
-              }
-            });
+    Thread worker =
+        Thread.ofVirtual()
+            .start(
+                () -> {
+                  try (var scope = enter()) {
+                    runs.requires("files");
+                    ready.countDown();
+                    disconnected.await();
+                    runs.boundary();
+                    continued.incrementAndGet();
+                    finished.complete(null);
+                  } catch (Throwable failed) {
+                    finished.completeExceptionally(failed);
+                  }
+                });
     assertTrue(ready.await(2, TimeUnit.SECONDS));
     available.clear();
     disconnected.countDown();
@@ -198,6 +199,8 @@ class WorkspaceRunsTest {
     assertEquals(0, continued.get());
     available.put("files", new Presence("files", "machine", "/work/project", "project"));
     finished.get(2, TimeUnit.SECONDS);
+    // The run is removed when the worker closes its scope after signalling completion.
+    assertTrue(worker.join(Duration.ofSeconds(2)));
     assertEquals(1, continued.get());
     assertEquals(Job.State.RUNNING, state.get());
     assertFalse(runs.live("job_test"));

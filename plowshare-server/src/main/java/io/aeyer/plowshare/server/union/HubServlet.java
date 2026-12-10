@@ -32,9 +32,8 @@ import org.eclipse.jgit.transport.resolver.ServiceNotEnabledException;
  * the two would then race for the tree rather than one strictly following the other. Calling {@code
  * admitPush} once, at the start of the pre-receive hook, closes that window: a {@code true} answer
  * holds the gate's write and run-ended paths off until {@link UnionGate#pushEnded} is called, in a
- * {@code finally} in the post-receive hook, for every outcome — win, loss or a pack that fails
- * before the post-receive hook even runs (the gate drops a stale mark on its own after its sync
- * patience, so a receive that never calls back cannot wedge a project offline forever).
+ * {@code finally} in the post-receive hook. JGit closes its post-receive executor even when
+ * processing admitted commands fails. A slow receive therefore keeps ownership until it settles.
  *
  * <p><b>The receive-pack factory reads the project off the request rather than re-parsing {@code
  * pathInfo} itself.</b> {@link #projectOf} cuts at the last {@code .git} boundary and is exercised

@@ -1,5 +1,6 @@
 package io.aeyer.plowshare.server.union;
 
+import io.aeyer.plowshare.protocol.FileAccess;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.FileVisitResult;
@@ -9,8 +10,10 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import org.eclipse.jgit.api.AddCommand;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.ResetCommand.ResetType;
 import org.eclipse.jgit.api.Status;
@@ -25,6 +28,9 @@ import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.storage.file.FileRepositoryBuilder;
+import org.eclipse.jgit.treewalk.AbstractTreeIterator;
+import org.eclipse.jgit.treewalk.FileTreeIterator;
+import org.eclipse.jgit.util.FS;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -160,20 +166,77 @@ public final class Hub {
         Git git = new Git(repo)) {
       git.add().addFilepattern(".").call();
       git.add().addFilepattern(".").setUpdate(true).call();
-      Status status = git.status().call();
-      if (status.getAdded().isEmpty()
-          && status.getChanged().isEmpty()
-          && status.getRemoved().isEmpty()) {
-        return Optional.empty();
-      }
-      PersonIdent who = new PersonIdent(author, author + SERVER_EMAIL_DOMAIN);
-      String committed =
-          git.commit().setAuthor(who).setCommitter(who).setMessage(message).call().getName();
-      recordTreeAt(committed);
-      return Optional.of(committed);
+      return commitIndex(git, author, message);
     } catch (GitAPIException failed) {
       throw new IllegalStateException("could not commit the tree at " + tree(), failed);
     }
+  }
+
+  /**
+   * Stages only the files changed by an authorized Personal operation (both names on a move).
+   * Ignore rules govern background Git discovery; an acknowledged explicit file mutation must still
+   * survive a checkout. Never sweep unrelated ignored or untracked files into this commit. The gate
+   * serializes the operation and verifies the checkout matches main before mutation.
+   */
+  Optional<String> commitPersonalFiles(List<Path> paths) {
+    try (Repository repo = worked();
+        Git git = new Git(repo)) {
+      if (paths.isEmpty()) throw new IllegalArgumentException("Personal change must name a file");
+      Path root = FileAccess.canonical(tree());
+      AddCommand add =
+          git.add().setAll(true).setWorkingTreeIterator(new ExplicitFileIterator(repo));
+      for (Path path : paths) {
+        Path target = FileAccess.canonical(path);
+        if (!target.startsWith(root) || target.equals(root) || Files.isDirectory(target)) {
+          throw new IllegalArgumentException("Personal change must name a file within the hub");
+        }
+        add.addFilepattern(root.relativize(target).toString());
+      }
+      add.call();
+      return commitIndex(git, SERVER_AUTHOR, "Personal workspace change");
+    } catch (GitAPIException failed) {
+      throw new IllegalStateException("could not commit Personal files at " + tree(), failed);
+    }
+  }
+
+  /** JGit's add command exposes its iterator rather than an add --force option. */
+  private static final class ExplicitFileIterator extends FileTreeIterator {
+    private final FS fs;
+
+    ExplicitFileIterator(Repository repository) {
+      super(repository);
+      fs = repository.getFS();
+    }
+
+    private ExplicitFileIterator(ExplicitFileIterator parent) {
+      super(parent, parent.getEntryFile(), parent.fs);
+      fs = parent.fs;
+    }
+
+    @Override
+    public boolean isEntryIgnored() {
+      return false;
+    }
+
+    @Override
+    protected AbstractTreeIterator enterSubtree() {
+      return new ExplicitFileIterator(this);
+    }
+  }
+
+  private Optional<String> commitIndex(Git git, String author, String message)
+      throws GitAPIException {
+    Status status = git.status().call();
+    if (status.getAdded().isEmpty()
+        && status.getChanged().isEmpty()
+        && status.getRemoved().isEmpty()) {
+      return Optional.empty();
+    }
+    PersonIdent who = new PersonIdent(author, author + SERVER_EMAIL_DOMAIN);
+    String committed =
+        git.commit().setAuthor(who).setCommitter(who).setMessage(message).call().getName();
+    recordTreeAt(committed);
+    return Optional.of(committed);
   }
 
   /** Parks the tree's changes against its index on a {@link #STRANDED} ref, if it has any. */
