@@ -214,6 +214,11 @@ root from the configured `PLOWSHARE_PROJECTS_WORKSPACE_DIRECTORY`, creating its
 `$PLOWSHARE_DATA_DIR/filestore.js`, mode 0600. Both parent directories must already
 exist and be writable by the server user. The standard Compose mounts provide them.
 
+On an empty data volume, the entrypoint initializes the server's layout marker
+before creating the default registry. If a previous first start already left
+files in an unmarked directory, inspect and preserve those files before following
+the server's layout-adoption instructions or selecting a fresh data directory.
+
 On first initialization, `PLOWSHARE_FILESTORES_MANAGER_HANDLE` selects the one
 account granted MANAGER access to this store. When omitted, the explicitly
 configured `PLOWSHARE_ADMIN_HANDLE` supplies that grant. If neither is configured,

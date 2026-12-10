@@ -183,7 +183,14 @@ class FileStoreStartupTests(unittest.TestCase):
         tools.mkdir()
         java = tools / "java"
         java.write_text(
-            '#!/bin/sh\nprintf "%s" "$PLOWSHARE_DEFAULT_FILESTORES_CONFIG_FILE"\n'
+            '#!/bin/sh\nset -eu\n'
+            'if [ "${3:-}" = "--initialize-data-layout" ]; then\n'
+            '  test "$4" = "$PLOWSHARE_DATA_DIR" && test ! -e "$4/filestore.js" || exit 1\n'
+            '  touch "$4/layout.properties"\n'
+            'else\n'
+            '  test -f "$PLOWSHARE_DATA_DIR/layout.properties"\n'
+            '  printf "%s" "$PLOWSHARE_DEFAULT_FILESTORES_CONFIG_FILE"\n'
+            'fi\n'
         )
         java.chmod(0o755)
         # The native cache is unrelated to this check; keep its mkdir in the
