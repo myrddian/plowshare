@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.aeyer.plowshare.protocol.frames.Code;
@@ -23,6 +24,7 @@ import io.aeyer.plowshare.server.approvals.ApprovalPolicy;
 import io.aeyer.plowshare.server.approvals.BudgetExtension;
 import io.aeyer.plowshare.server.approvals.ConductorContinuation;
 import io.aeyer.plowshare.server.approvals.FileApproval;
+import io.aeyer.plowshare.server.approvals.GoalApprovalContinuations;
 import io.aeyer.plowshare.server.approvals.RunApproval;
 import io.aeyer.plowshare.server.approvals.RunApprovalStore;
 import io.aeyer.plowshare.server.archive.ProjectStore;
@@ -370,6 +372,21 @@ class ApprovalFramesTest {
 
   private Outcome routeAs(String handle, String type, String json) {
     return router.route(FrameParity.frame(type, json), new Asking("tab-1", handle));
+  }
+
+  @Test
+  void goal_continuations_are_resolved_when_an_answer_is_routed() {
+    ObjectProvider<GoalApprovalContinuations> goals = mock();
+    frames.useGoalApprovals(goals);
+    verifyNoInteractions(goals);
+
+    when(goals.getIfAvailable(any())).thenReturn(ASKED.conversation()::equals);
+    when(store.allow("apr_1", RunApproval.ONCE, null, "enzo")).thenReturn(true);
+    Outcome answer = route(FrameTypes.APPROVAL_ANSWER, "{\"id\":\"apr_1\",\"decision\":\"once\"}");
+
+    assertEquals(Code.OK, answer.code());
+    verify(goals).getIfAvailable(any());
+    verify(runs, never()).start(any(), any());
   }
 
   @Test

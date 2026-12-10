@@ -44,7 +44,13 @@ public class ApprovalFrames implements FrameArea {
 
   @Autowired
   public void useGoalApprovals(ObjectProvider<GoalApprovalContinuations> goals) {
-    goalApprovals = goals.getIfAvailable(() -> GoalApprovalContinuations.NONE);
+    // Goal waits use messaging, which installs log stages on these frames during startup.
+    // Resolve the owner only when routing an approval answer.
+    goalApprovals =
+        conversation ->
+            goals
+                .getIfAvailable(() -> GoalApprovalContinuations.NONE)
+                .ownsConversation(conversation);
   }
 
   @Autowired
