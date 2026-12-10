@@ -232,7 +232,7 @@ public final class SearchTool implements AgentTool {
             ? search.search(request.query(), request.pageSize(), request.max(), request.page())
             : search.search(
                 request.query(), request.pageSize(), request.max(), request.page(), work);
-    return new WebToolRequest.Result(renderForCaller(page), page.refusal() == null);
+    return new WebToolRequest.Result(renderForCaller(page), page.refusal() == null, page.hits());
   }
 
   String refused(String reason) {

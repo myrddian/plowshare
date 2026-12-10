@@ -10,6 +10,7 @@ import io.aeyer.plowshare.protocol.EnvironmentFile;
 import io.aeyer.plowshare.protocol.Home;
 import io.aeyer.plowshare.server.agents.ToolArguments.BadArguments;
 import io.aeyer.plowshare.server.approvals.ApprovalDelivery;
+import io.aeyer.plowshare.server.approvals.ApprovalPolicy;
 import io.aeyer.plowshare.server.approvals.ApprovalReviews;
 import io.aeyer.plowshare.server.approvals.CommandApprovals;
 import io.aeyer.plowshare.server.approvals.OperationApprovalReview;
@@ -265,7 +266,8 @@ public final class RunTool implements RetainedApprovalTool {
       EnvironmentFile.Side allowed,
       String offBecause,
       Duration timeout,
-      String stdin) {
+      String stdin,
+      boolean canonicalServerCwd) {
 
     /** A plan with no input. */
     Plan(
@@ -276,7 +278,7 @@ public final class RunTool implements RetainedApprovalTool {
         EnvironmentFile.Side allowed,
         String offBecause,
         Duration timeout) {
-      this(argv, cwd, provider, side, allowed, offBecause, timeout, null);
+      this(argv, cwd, provider, side, allowed, offBecause, timeout, null, false);
     }
 
     HookContext.RunEnvironment environment() {
@@ -558,7 +560,13 @@ public final class RunTool implements RetainedApprovalTool {
         plan.argv(),
         plan.cwd().toString(),
         plan.stdin(),
-        reviewCall);
+        reviewCall,
+        ApprovalPolicy.Kind.COMMAND,
+        List.of(),
+        Optional.empty(),
+        false,
+        null,
+        plan.canonicalServerCwd() ? plan.timeout() : null);
   }
 
   /** What {@link #run} refuses: the place a let-through command was judged for is gone. */
@@ -883,7 +891,8 @@ public final class RunTool implements RetainedApprovalTool {
         allowed,
         placed.offBecause(),
         Duration.ofSeconds(Math.min(asked, limit)),
-        stdin);
+        stdin,
+        placed.canonicalServerCwd());
   }
 
   /** What stands for a shell operator when it is a whole argument: nothing but a shell reads it. */
@@ -1054,7 +1063,8 @@ public final class RunTool implements RetainedApprovalTool {
       if (refused != null) {
         return refused;
       }
-      if (policyReview != null) policyReview.requireCurrent(reviewRequest(plan, home));
+      var reviewed = policyReview == null ? null : reviewRequest(plan, home);
+      if (reviewed != null) policyReview.requireCurrent(reviewed);
       if (codeMap != null) codeMap.beforeMutation(home);
       try {
         CommandRunner.Outcome outcome =
@@ -1066,6 +1076,10 @@ public final class RunTool implements RetainedApprovalTool {
                     plan.timeout(),
                     plan.stdin(),
                     cancelled);
+        if (reviewed != null
+            && Integer.valueOf(0).equals(outcome.exitCode())
+            && !outcome.timedOut()
+            && !outcome.cancelled()) policyReview.completed(reviewed);
         return render(plan, outcome);
       } finally {
         if (codeMap != null) codeMap.afterMutation(home, List.of());

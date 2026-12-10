@@ -175,7 +175,11 @@ public class FetchService {
   public FetchWindow read(String url, int offset, WebRequestWork work) {
     validate(url, offset);
     if (work != null && work.stopped()) return stopped(url, offset);
-    String key = UrlKey.of(url);
+    FetchDomainPolicy domains = properties.domainPolicy();
+    if (domains.denial(url).isPresent())
+      return refusal(url, offset, "Fetch destination denied by deployment policy.");
+    // Older rows carry only the requested URL, not all redirects that supplied the body.
+    String key = domains.scope(UrlKey.of(url));
     Instant now = clock.instant();
 
     Optional<FetchedPage> stored = store.find(key);
@@ -232,7 +236,18 @@ public class FetchService {
     FetchAnswer answer =
         work == null
             ? fetcher.fetch(url)
-            : fetcher.fetch(url, work.restrictRedirects(hop -> suppressedBy(hop).isEmpty()));
+            : fetcher.fetch(
+                url,
+                work.restrictRedirects(
+                    hop -> {
+                      if (domains.denial(hop).isPresent()) {
+                        // Let the run record its deterministic denial, even if this host is also
+                        // unreachable by the provider. A caller's allow cannot override the rule.
+                        work.permitsRedirect(hop);
+                        return false;
+                      }
+                      return suppressedBy(hop).isEmpty();
+                    }));
     if (work != null && work.stopped()) return stopped(url, offset);
     if (!answer.isOk()) {
       return refusal(

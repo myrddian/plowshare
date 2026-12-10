@@ -106,6 +106,11 @@ public final class MirrorProvider implements FileProvider, ScopedRuleSource {
   }
 
   @Override
+  public boolean verifiesCanonicalPaths() {
+    return true;
+  }
+
+  @Override
   public Path reviewPath(Path path) {
     return snapshot(() -> toWorkspace(inner.reviewPath(toTree(path))));
   }

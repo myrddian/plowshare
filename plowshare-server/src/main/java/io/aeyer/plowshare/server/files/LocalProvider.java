@@ -290,6 +290,11 @@ public final class LocalProvider implements FileProvider {
   }
 
   @Override
+  public boolean verifiesCanonicalPaths() {
+    return true;
+  }
+
+  @Override
   public Path reviewPath(Path path) {
     return FileAccess.canonical(path);
   }

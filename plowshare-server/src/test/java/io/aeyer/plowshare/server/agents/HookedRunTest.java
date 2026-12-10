@@ -6,9 +6,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.aeyer.plowshare.protocol.Home;
 import io.aeyer.plowshare.protocol.ToolCall;
 import io.aeyer.plowshare.protocol.fetch.FetchWindow;
+import io.aeyer.plowshare.protocol.search.Hit;
 import io.aeyer.plowshare.protocol.search.SearchPage;
 import io.aeyer.plowshare.server.approvals.ApprovalReviewSessions;
 import io.aeyer.plowshare.server.approvals.RunApproval;
@@ -17,6 +19,7 @@ import io.aeyer.plowshare.server.events.AgentRunner;
 import io.aeyer.plowshare.server.events.EventPayload;
 import io.aeyer.plowshare.server.events.FiringRecord;
 import io.aeyer.plowshare.server.events.TriggerRecord;
+import io.aeyer.plowshare.server.fetch.FetchDomainPolicy;
 import io.aeyer.plowshare.server.fetch.FetchService;
 import io.aeyer.plowshare.server.files.SessionGoneException;
 import io.aeyer.plowshare.server.hooks.Addition;
@@ -63,6 +66,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The five stages, driven through a real run loop with a scripted model. */
 class HookedRunTest {
@@ -432,6 +437,170 @@ class HookedRunTest {
   }
 
   @Test
+  void released_election_result_explains_the_followup_and_the_exact_fetch() throws Exception {
+    String query = "Wollert local news";
+    String followup = "Thomastown election result";
+    String url = "https://elections.example/results/thomastown";
+    String excerpt = "The Thomastown electorate includes parts of Wollert.";
+    var search = mock(SearchService.class);
+    when(search.search(eq(query), eq(10), eq(30), eq(1), any()))
+        .thenReturn(
+            new SearchPage(
+                List.of(new Hit(url, "Thomastown district", excerpt)), 1, 10, 1, false, null));
+    when(search.search(eq(followup), eq(10), eq(30), eq(1), any()))
+        .thenReturn(new SearchPage(List.of(), 1, 10, 0, false, null));
+    var fetch = mock(FetchService.class);
+    when(fetch.read(eq(url), eq(0), any()))
+        .thenReturn(new FetchWindow(url, "District results", "Declared", 0, 8, 8, false, null));
+    var review = webReviews(WebToolReviews.Gate.ASK_HUMAN);
+    when(review.gate(any(), any(), any(), any()))
+        .thenAnswer(
+            call -> {
+              WebToolReviews.Context context = call.getArgument(0);
+              WebToolReviews.Intent intent = call.getArgument(2);
+              assertEquals("Report local news for Wollert", context.task());
+              boolean related =
+                  intent.history().stream()
+                      .filter(parent -> query.equals(parent.query()))
+                      .flatMap(parent -> parent.hits().stream())
+                      .anyMatch(hit -> url.equals(hit.url()) && excerpt.equals(hit.snippet()));
+              boolean allow =
+                  switch (intent.operation()) {
+                    case WebToolRequest.Search operation ->
+                        operation.query().equals(query)
+                            || (operation.query().equals(followup) && related);
+                    case WebToolRequest.Fetch operation ->
+                        related && intent.exactSearchResult() && operation.url().equals(url);
+                  };
+              return new WebToolReviews.GateDecision(
+                  allow ? WebToolReviews.Gate.ALLOW : WebToolReviews.Gate.ASK_HUMAN,
+                  allow ? "Relevant to the local news task" : "Missing evidence for this request");
+            });
+    var model =
+        new Scripted()
+            .then(
+                () ->
+                    asking(
+                        new ToolCall("district", SearchTool.NAME, "{\"query\":\"" + query + "\"}")))
+            .then(
+                () ->
+                    asking(
+                        new ToolCall(
+                            "result", SearchTool.NAME, "{\"query\":\"" + followup + "\"}")))
+            .then(() -> asking(new ToolCall("open", FetchTool.NAME, "{\"url\":\"" + url + "\"}")));
+    var runtime = webRuntime(model, review, new SearchTool(search), new FetchTool(fetch));
+    var log = new Recorded();
+    log.speaker = Speaker.person("alice");
+    var outcome =
+        runtime.run(
+            agent("contrarian").withTools(List.of(SearchTool.NAME, FetchTool.NAME)),
+            "Report local news for Wollert",
+            Home.of("fixture"),
+            Budget.of(20),
+            () -> false,
+            null,
+            JobWatch.UNWATCHED,
+            log,
+            TurnCap.none(),
+            List.of(),
+            "alice");
+    assertEquals(Outcome.Ending.ANSWERED, outcome.ending());
+    verify(search).search(eq(followup), eq(10), eq(30), eq(1), any());
+    verify(fetch).read(eq(url), eq(0), any());
+    assertTrue(
+        log.entries.stream()
+            .filter(entry -> entry.kind() == EntryKind.DIAGNOSTIC)
+            .noneMatch(entry -> entry.content().contains("\"verdict\":\"ASK_HUMAN\"")));
+    var json = new ObjectMapper();
+    var parents = new ArrayList<String>();
+    String searchReview = null;
+    for (var entry : log.entries) {
+      if (entry.kind() != EntryKind.DIAGNOSTIC
+          || !entry.content().startsWith(WebToolSecurity.AUDIT_PREFIX)) continue;
+      var audit = json.readTree(entry.content().substring(WebToolSecurity.AUDIT_PREFIX.length()));
+      if (!audit.path("reason").asText().equals("intent_review")) continue;
+      assertEquals("Relevant to the local news task", audit.path("rationale").asText());
+      if (audit.path("call").asText().equals("district")) searchReview = audit.get("id").asText();
+      else parents.add(audit.path("sourceReviews").required(0).asText());
+    }
+    assertEquals(List.of(searchReview, searchReview), parents);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void a_rewritten_result_or_a_changed_search_policy_cannot_supply_link_provenance(boolean rewrite)
+      throws Exception {
+    String url = "https://elections.example/results/district";
+    var search = mock(SearchService.class);
+    when(search.search(anyString(), eq(10), eq(30), eq(1), any()))
+        .thenReturn(
+            new SearchPage(
+                List.of(new Hit(url, "District results", "Local election results")),
+                1,
+                10,
+                1,
+                false,
+                null));
+    var fetch = mock(FetchService.class);
+    var review = webReviews(WebToolReviews.Gate.ALLOW);
+    var revision = new AtomicReference<>("initial");
+    when(review.policy(any(), any(), any()))
+        .thenAnswer(call -> new WebToolReviews.Policy("", "", revision.get()));
+    when(review.gate(any(), any(), any(), any()))
+        .thenAnswer(
+            call -> {
+              WebToolReviews.Intent intent = call.getArgument(2);
+              if (intent.operation() instanceof WebToolRequest.Fetch) {
+                assertTrue(intent.history().isEmpty());
+                assertFalse(intent.exactSearchResult());
+                return new WebToolReviews.GateDecision(
+                    WebToolReviews.Gate.DENY, "Follow-up lacks verified context");
+              }
+              return new WebToolReviews.GateDecision(WebToolReviews.Gate.ALLOW, "Public research");
+            });
+    var model =
+        new Scripted()
+            .then(
+                () ->
+                    asking(
+                        new ToolCall(
+                            "original-search", SearchTool.NAME, "{\"query\":\"local news\"}")))
+            .then(
+                () -> {
+                  if (!rewrite) revision.set("revised");
+                  return asking(
+                      new ToolCall("next-fetch", FetchTool.NAME, "{\"url\":\"" + url + "\"}"));
+                });
+    var runtime = webRuntime(model, review, new SearchTool(search), new FetchTool(fetch));
+    if (rewrite)
+      runtime.useHooks(
+          new Hooks() {
+            @Override
+            public ToolPost toolPost(HookContext context, String name, String args, String result) {
+              return ToolPost.untouched(SearchTool.NAME.equals(name) ? "Results removed" : result);
+            }
+          });
+    var log = new Recorded();
+    log.speaker = Speaker.person("alice");
+    var outcome =
+        runtime.run(
+            agent("contrarian").withTools(List.of(SearchTool.NAME, FetchTool.NAME)),
+            "Report local news",
+            Home.of("fixture"),
+            Budget.of(20),
+            () -> false,
+            null,
+            JobWatch.UNWATCHED,
+            log,
+            TurnCap.none(),
+            List.of(),
+            "alice");
+    assertEquals(Outcome.Ending.ANSWERED, outcome.ending());
+    verify(review, times(2)).gate(any(), any(), any(), any());
+    verifyNoInteractions(fetch);
+  }
+
+  @Test
   void fenced_web_refusals_keep_their_call_ids_and_reused_ids_start_fresh() throws Exception {
     var calls = mock(SearchService.class);
     when(calls.search(anyString(), eq(10), eq(30), eq(1), any()))
@@ -519,7 +688,9 @@ class HookedRunTest {
             any(),
             argThat(intent -> destination.equals(intent.operation().destination())),
             any()))
-        .thenReturn(WebToolReviews.Gate.ASK_HUMAN);
+        .thenReturn(
+            new WebToolReviews.GateDecision(
+                WebToolReviews.Gate.ASK_HUMAN, "Unconfirmed destination"));
     when(calls.read(eq(original), eq(0), any()))
         .thenAnswer(
             invocation -> {
@@ -554,6 +725,55 @@ class HookedRunTest {
                         && entry.content().contains("redirect_destination")
                         && entry.content().contains("\"DENY\"")));
     verify(review, never()).monitor(any(), any(), any(), any(), any());
+  }
+
+  @Test
+  void configured_dangerous_domain_is_denied_and_audited_for_direct_and_redirected_fetches()
+      throws Exception {
+    String original = "https://news.example/report";
+    String blocked = "https://offers.blocked.example/offer";
+    String reason = "Confirmed phishing distribution";
+    var domains =
+        new FetchDomainPolicy(List.of(new FetchDomainPolicy.Rule("blocked.example", reason)));
+    for (boolean redirect : List.of(false, true)) {
+      var review = webReviews(WebToolReviews.Gate.ALLOW);
+      var calls = mock(FetchService.class);
+      if (redirect) {
+        when(calls.read(eq(original), eq(0), any()))
+            .thenAnswer(
+                invocation -> {
+                  WebRequestWork work = invocation.getArgument(2);
+                  assertFalse(work.permitsRedirect(blocked));
+                  return new FetchWindow(original, null, null, 0, 0, 0, false, "Redirect refused");
+                });
+      }
+      String request = redirect ? original : blocked;
+      var model =
+          new Scripted()
+              .then(
+                  () ->
+                      asking(new ToolCall("f1", FetchTool.NAME, "{\"url\":\"" + request + "\"}")));
+      var log = new Recorded();
+      assertEquals(
+          Outcome.Ending.ANSWERED,
+          runWeb(webRuntime(model, review, domains, new FetchTool(calls)), log, FetchTool.NAME)
+              .ending());
+      if (redirect) verify(calls).read(eq(original), eq(0), any());
+      else verifyNoInteractions(calls);
+      verify(review, never())
+          .gate(
+              any(),
+              any(),
+              argThat(intent -> blocked.equals(intent.operation().destination())),
+              any());
+      assertTrue(
+          log.entries.stream()
+              .anyMatch(
+                  entry ->
+                      entry.kind() == EntryKind.DIAGNOSTIC
+                          && entry.content().contains("\"DENY\"")
+                          && entry.content().contains(reason)));
+    }
   }
 
   @Test
@@ -645,7 +865,8 @@ class HookedRunTest {
             reviewer,
             new LocalTextFilter(new FilteringProperties()),
             Duration.ofSeconds(10),
-            Duration.ofMinutes(2));
+            Duration.ofMinutes(2),
+            FetchDomainPolicy.empty());
     var tool =
         security
             .within(
@@ -849,7 +1070,8 @@ class HookedRunTest {
   private static WebToolReviews webReviews(WebToolReviews.Gate gate) {
     WebToolReviews review = mock(WebToolReviews.class);
     when(review.policy(any(), any(), any())).thenReturn(new WebToolReviews.Policy("", "", "v1"));
-    when(review.gate(any(), any(), any(), any())).thenReturn(gate);
+    when(review.gate(any(), any(), any(), any()))
+        .thenReturn(new WebToolReviews.GateDecision(gate, "Fixture review"));
     return review;
   }
 
@@ -1011,14 +1233,20 @@ class HookedRunTest {
         "alice");
   }
 
-  private static JobRuntime webRuntime(Scripted model, WebToolReviews reviews, AgentTool tool) {
-    JobRuntime runtime = runtime(model, tool);
+  private static JobRuntime webRuntime(Scripted model, WebToolReviews reviews, AgentTool... tools) {
+    return webRuntime(model, reviews, FetchDomainPolicy.empty(), tools);
+  }
+
+  private static JobRuntime webRuntime(
+      Scripted model, WebToolReviews reviews, FetchDomainPolicy domains, AgentTool... tools) {
+    JobRuntime runtime = runtime(model, tools);
     runtime.useWebToolSecurity(
         new WebToolSecurity(
             reviews,
             new LocalTextFilter(new FilteringProperties()),
             Duration.ofSeconds(5),
-            Duration.ofMinutes(15)));
+            Duration.ofMinutes(15),
+            domains));
     return runtime;
   }
 

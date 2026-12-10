@@ -120,7 +120,7 @@ public class FetchConfig {
    */
   @Bean
   public PageFetcher pageFetcher(okhttp3.OkHttpClient http, FetchProperties props) {
-    return guardedFetcher(http, allowlist, props.getTimeout());
+    return guardedFetcher(http, allowlist, props.getTimeout(), props.domainPolicy());
   }
 
   /**
@@ -131,11 +131,25 @@ public class FetchConfig {
    */
   public static BuiltinFetcher guardedFetcher(
       okhttp3.OkHttpClient base, FetchAllowlist allowlist, Duration timeout) {
+    return guardedFetcher(base, allowlist, timeout, FetchDomainPolicy.empty());
+  }
+
+  @Bean
+  public FetchDomainPolicy fetchDomainPolicy(FetchProperties props) {
+    return props.domainPolicy();
+  }
+
+  static BuiltinFetcher guardedFetcher(
+      okhttp3.OkHttpClient base,
+      FetchAllowlist allowlist,
+      Duration timeout,
+      FetchDomainPolicy domains) {
     Map<FetchAllowlist.Entry, okhttp3.OkHttpClient> exempt = new LinkedHashMap<>();
     for (FetchAllowlist.Entry entry : allowlist.entries()) {
       exempt.put(entry, derive(base, GuardedSockets.exempting(entry.port())));
     }
-    return new BuiltinFetcher(derive(base, GuardedSockets.strict()), exempt, allowlist, timeout);
+    return new BuiltinFetcher(
+        derive(base, GuardedSockets.strict()), exempt, allowlist, timeout, domains);
   }
 
   /** {@code base} with no redirects, no proxy, guarded sockets and a pool of its own. */

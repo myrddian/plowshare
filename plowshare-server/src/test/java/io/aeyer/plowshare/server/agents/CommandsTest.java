@@ -1,6 +1,7 @@
 package io.aeyer.plowshare.server.agents;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -9,10 +10,18 @@ import static org.mockito.Mockito.when;
 
 import io.aeyer.plowshare.protocol.CommandRunner;
 import io.aeyer.plowshare.protocol.EnvironmentFile;
+import io.aeyer.plowshare.protocol.FileAccess;
+import io.aeyer.plowshare.protocol.Home;
 import io.aeyer.plowshare.server.files.FileProvider;
+import io.aeyer.plowshare.server.files.Grant;
+import io.aeyer.plowshare.server.files.LocalProvider;
+import io.aeyer.plowshare.server.files.Mode;
 import io.aeyer.plowshare.server.files.ProviderRouter;
+import io.aeyer.plowshare.server.files.Scope;
 import io.aeyer.plowshare.server.hooks.HookContext;
 import io.aeyer.plowshare.server.hooks.ToolPre;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -21,6 +30,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class CommandsTest {
 
@@ -28,6 +38,28 @@ class CommandsTest {
     EnvironmentFile.Side d = EnvironmentFile.Side.DEFAULT;
     return new EnvironmentFile.Side(
         mode, shells, d.inherit(), d.env(), d.timeout(), d.outputBytes(), d.isolation());
+  }
+
+  @Test
+  void a_retargetable_cwd_is_never_evidence_for_an_exact_prior_command(@TempDir Path temp)
+      throws IOException {
+    Path root = temp.toRealPath();
+    Path first = Files.createDirectory(root.resolve("first"));
+    Path second = Files.createDirectory(root.resolve("second"));
+    Path alias = Files.createSymbolicLink(root.resolve("current"), first);
+    var provider =
+        LocalProvider.over(
+            FileAccess.of(List.of(root), List.of()),
+            List.of(new Grant(Scope.WORKSPACE, Mode.READ)));
+    var router = new ProviderRouter(home -> List.of(provider));
+    var environments = new Environments(name -> null, id -> null, null);
+    Home home = Home.of("project");
+    List<String> argv = List.of("pwd");
+    assertTrue(Commands.place(router, environments, home, first, argv).canonicalServerCwd());
+    assertFalse(Commands.place(router, environments, home, alias, argv).canonicalServerCwd());
+    Files.delete(alias);
+    Files.createSymbolicLink(alias, second);
+    assertFalse(Commands.place(router, environments, home, alias, argv).canonicalServerCwd());
   }
 
   @Test

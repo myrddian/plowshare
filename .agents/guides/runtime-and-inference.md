@@ -185,6 +185,12 @@ Policy is private server data exposed by owner-only policy operations, not an
 agent-editable Personal file. A missing policy is Manual; an invalid policy never
 supplies stale automatic permission.
 
+The run can supply matching completed operation IDs to file and command reviewers,
+and matching released search hits to the web reviewer. These observations explain
+task relevance. Keep approval eligibility, authenticated task evidence and
+destination checks independent of this history. See the [coverage boundaries](../../docs/approval-policies.md#coverage-boundaries)
+and [web review lifecycle](../../docs/web-tool-security-design.md#request-lifecycle).
+
 Human questions retain the original tool name and exact arguments through
 `SuspendedRunCalls`. The claim prevents replay. A receipt can prove a refusal
 before dispatch, a sent request with unknown effect, or a typed confirmation

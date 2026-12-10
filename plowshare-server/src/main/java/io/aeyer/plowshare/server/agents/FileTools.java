@@ -337,17 +337,24 @@ public final class FileTools {
 
       @Override
       public String runFrom(String arguments, Home home, Function<Path, Target> targets) {
+        return runObserved(arguments, home, targets, () -> {});
+      }
+
+      @Override
+      public String runObserved(
+          String arguments, Home home, Function<Path, Target> targets, Runnable completed) {
         reads.codeMap.beforeMutation(home);
         var changed = new ArrayList<Path>();
         try {
-          return routed.runFrom(
+          return routed.runObserved(
               arguments,
               home,
               path -> {
                 Target target = targets.apply(path);
                 changed.add(target.path().normalize());
                 return target;
-              });
+              },
+              completed);
         } finally {
           reads.codeMap.afterMutation(home, changed);
         }
@@ -360,6 +367,12 @@ public final class FileTools {
   /** Executes the exact reviewed arguments using the provider binding checked before execution. */
   interface Routed extends AgentTool {
     String runFrom(String argumentsJson, Home home, Function<Path, Target> targets);
+
+    /** Reads/edits signal confirmed I/O before their error-to-text conversion. */
+    default String runObserved(
+        String arguments, Home home, Function<Path, Target> targets, Runnable completed) {
+      return runFrom(arguments, home, targets);
+    }
   }
 
   interface VerifiableMutation extends AgentTool {
@@ -456,6 +469,18 @@ public final class FileTools {
     }
 
     @Override
+    public String runObserved(
+        String arguments, Home home, Function<Path, Target> targets, Runnable completed) {
+      try {
+        String result = read(arguments, targets);
+        completed.run();
+        return result;
+      } catch (BadArguments | WorkspaceRefusedException refused) {
+        return refused.getMessage();
+      }
+    }
+
+    @Override
     public boolean typedResults(Home home) {
       return true;
     }
@@ -466,12 +491,18 @@ public final class FileTools {
     }
 
     AgentTool.Result readResultFrom(String arguments, Function<Path, Target> targets) {
+      return readResultFrom(arguments, targets, () -> {});
+    }
+
+    AgentTool.Result readResultFrom(
+        String arguments, Function<Path, Target> targets, Runnable completed) {
       try {
         JsonNode args = readArguments(arguments);
         Path path = path(args, READ_NAME);
         Asked asked = window(args);
         Target target = targets.apply(path);
         FileRead read = target.provider().readWindow(target.path(), asked.window());
+        completed.run();
         reads.saw(target.path());
         if (read instanceof FileRead.Exact exact)
           return new AgentTool.Result(
@@ -1360,17 +1391,21 @@ public final class FileTools {
     public String run(String argumentsJson, Home home) {
       Objects.requireNonNull(argumentsJson, "argumentsJson");
       Objects.requireNonNull(home, "home");
-      return result(argumentsJson, path -> router.targetFor(home, path));
+      return runFrom(argumentsJson, home, path -> router.targetFor(home, path));
     }
 
     @Override
     public String runFrom(String argumentsJson, Home home, Function<Path, Target> targets) {
-      return result(argumentsJson, targets);
+      return runObserved(argumentsJson, home, targets, () -> {});
     }
 
-    private String result(String argumentsJson, Function<Path, Target> targets) {
+    @Override
+    public String runObserved(
+        String argumentsJson, Home home, Function<Path, Target> targets, Runnable completed) {
       try {
-        return answer(argumentsJson, targets);
+        String result = answer(argumentsJson, targets);
+        completed.run();
+        return result;
       } catch (BadArguments | WorkspaceRefusedException correctable) {
         return correctable.getMessage();
       }

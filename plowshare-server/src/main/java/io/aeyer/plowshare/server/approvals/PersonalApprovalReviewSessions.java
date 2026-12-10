@@ -5,6 +5,7 @@ import io.aeyer.plowshare.server.agents.AgentDefinition;
 import io.aeyer.plowshare.server.auth.ServiceCredentials;
 import io.aeyer.plowshare.server.faults.CallerFault;
 import io.aeyer.plowshare.server.files.FileProvider.PersonalWorkspace;
+import io.aeyer.plowshare.server.files.LocalProvider;
 import io.aeyer.plowshare.server.files.WorkspaceRefusedException;
 import io.aeyer.plowshare.server.union.MirrorProvider;
 import java.nio.charset.StandardCharsets;
@@ -12,6 +13,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -120,9 +122,58 @@ public final class PersonalApprovalReviewSessions implements ApprovalReviewSessi
         String cwd,
         String inputDigest,
         Optional<PersonalWorkspace> personalWorkspace,
-        boolean securityFileMutation) {}
+        boolean securityFileMutation,
+        String canonicalFile,
+        Duration commandTimeout) {}
 
     private record Grant(long revision, String bot, AgentDefinition definition, boolean human) {}
+
+    // This session belongs to one admitted agent task. Retain only digests and observed call IDs.
+    private record Observed(String target, ApprovalIntent.PriorAction action) {}
+
+    private final ArrayDeque<Observed> observed = new ArrayDeque<>();
+
+    private String evidenceTarget(Request request) {
+      if (request.securityFileMutation() || request.project() == null) return null;
+      if (request.canonicalFile() != null)
+        return digestParts(
+            List.of(request.project(), request.provider(), "file", request.canonicalFile()));
+      // A remote session name can survive a client replacement. Its identity alone cannot
+      // establish that this command would execute on the previously observed machine.
+      if (request.commandTimeout() == null || !LocalProvider.NAME.equals(request.provider()))
+        return null;
+      return digestParts(
+          Stream.concat(
+                  Stream.of(
+                      request.project(),
+                      request.provider(),
+                      "command",
+                      request.cwd(),
+                      request.commandTimeout().toString(),
+                      Objects.toString(digest(request.stdin()), "absent")),
+                  request.argv().stream())
+              .toList());
+    }
+
+    @Override
+    public synchronized void completed(Request request) {
+      String key = evidenceTarget(request);
+      if (key == null) return;
+      if (observed.size() == 64) observed.removeFirst();
+      observed.addLast(
+          new Observed(key, new ApprovalIntent.PriorAction(request.call(), request.kind())));
+    }
+
+    private synchronized List<ApprovalIntent.PriorAction> related(Request request) {
+      String key = evidenceTarget(request);
+      if (key == null) return List.of();
+      return observed.reversed().stream()
+          .filter(prior -> key.equals(prior.target()))
+          .map(Observed::action)
+          .filter(action -> !action.call().equals(request.call()))
+          .limit(8)
+          .toList();
+    }
 
     private final Context context;
     private final ConcurrentHashMap<Target, Grant> allowed = new ConcurrentHashMap<>();
@@ -171,7 +222,7 @@ public final class PersonalApprovalReviewSessions implements ApprovalReviewSessi
         PersonalBotReviewer botReview =
             (name, intent, rules, cleared, work) ->
                 Objects.requireNonNull(models.get()).review(name, intent, rules, cleared, work);
-        capturedIntent = intent(request);
+        capturedIntent = intent(request, related(request));
         result =
             new PolicyApprovalReviews(securityReview, botReview, budget)
                 .review(
@@ -300,6 +351,10 @@ public final class PersonalApprovalReviewSessions implements ApprovalReviewSessi
     }
 
     private ApprovalIntent intent(Request request) {
+      return intent(request, List.of());
+    }
+
+    private ApprovalIntent intent(Request request, List<ApprovalIntent.PriorAction> related) {
       String task = context.authenticatedTask();
       boolean taskTooLong = task != null && task.length() > 16000;
       // A supplied task that exceeds the evidence limit may contain restrictions. Treat it as
@@ -345,7 +400,8 @@ public final class PersonalApprovalReviewSessions implements ApprovalReviewSessi
               && ownerPersonal.isPresent()
               && request.kind() == ApprovalPolicy.Kind.FILE_READ,
           request.securityFileMutation(),
-          scheduledTask);
+          scheduledTask,
+          related);
     }
 
     private Target target(Request request) {
@@ -363,7 +419,9 @@ public final class PersonalApprovalReviewSessions implements ApprovalReviewSessi
           request.cwd(),
           digest(request.stdin()),
           request.personalWorkspace(),
-          request.securityFileMutation());
+          request.securityFileMutation(),
+          request.canonicalFile(),
+          request.commandTimeout());
     }
   }
 
@@ -373,6 +431,13 @@ public final class PersonalApprovalReviewSessions implements ApprovalReviewSessi
     Path output = workspace.root().resolve("Out");
     Path file = Path.of(paths.getFirst());
     return file.equals(file.normalize()) && file.startsWith(output) && !file.equals(output);
+  }
+
+  /** Length-prefix components so spaces, newlines and argument boundaries remain distinct. */
+  private static String digestParts(List<String> fields) {
+    StringBuilder encoded = new StringBuilder();
+    for (String field : fields) encoded.append(field.length()).append(':').append(field);
+    return digest(encoded.toString());
   }
 
   private static String digest(String input) {

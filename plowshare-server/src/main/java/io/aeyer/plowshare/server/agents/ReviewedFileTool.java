@@ -281,7 +281,8 @@ final class ReviewedFileTool
           List.of(
               sourceName, resolved.path().equals(destination) ? to : resolved.path().toString());
     }
-    String cwd = source.path().getParent().toString();
+    Path parent = source.path().getParent();
+    String cwd = (parent == null ? source.path() : parent).toString();
     String digest = digest(arguments);
     var request =
         new OperationApprovalReview.Request(
@@ -300,7 +301,13 @@ final class ReviewedFileTool
                   case FILE_WRITE -> mutation.personalWorkspace();
                   default -> Optional.empty();
                 },
-            securityFileMutation);
+            securityFileMutation,
+            from.equals(source.path().normalize().toString())
+                    && provider.verifiesCanonicalPaths()
+                    && (read != null ? read.canonical() : mutation.canonical())
+                ? from
+                : null,
+            null);
     var file =
         new FileApproval(
             kind,
@@ -376,7 +383,11 @@ final class ReviewedFileTool
     try {
       Prepared current = require(arguments, home);
       if (delegate instanceof FileTools.Routed routed)
-        return routed.runFrom(arguments, home, path -> bind.apply(current.targets().get(path)));
+        return routed.runObserved(
+            arguments,
+            home,
+            path -> bind.apply(current.targets().get(path)),
+            () -> review.completed(current.request()));
       return delegate.run(arguments, home, usage);
     } catch (WorkspaceRefusedException refused) {
       return refused.getMessage();
@@ -393,9 +404,13 @@ final class ReviewedFileTool
     try {
       Prepared current = require(arguments, home);
       if (delegate instanceof FileTools.Read read)
-        return read.readResultFrom(arguments, current.targets()::get);
+        return read.readResultFrom(
+            arguments, current.targets()::get, () -> review.completed(current.request()));
       if (delegate instanceof FileTools.Routed routed)
-        return new AgentTool.Result(routed.runFrom(arguments, home, current.targets()::get), null);
+        return new AgentTool.Result(
+            routed.runObserved(
+                arguments, home, current.targets()::get, () -> review.completed(current.request())),
+            null);
       return delegate instanceof AgentTool.ContentTool content
           ? content.runResult(arguments, home, usage)
           : new AgentTool.Result(delegate.run(arguments, home, usage), null);

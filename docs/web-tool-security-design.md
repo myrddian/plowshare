@@ -203,6 +203,7 @@ consistently before parent disclosure.
 | Call and attempt identity | Which parent tool call, job, requesting agent/model, and contained operation the review governed. |
 | Request and policy references | The canonical tool and verb, reviewed request digest, policy sources and version, and associated clarification or human approval. |
 | Verdict and reason | Whether the gate allowed, challenged, asked the human, or denied. For a monitor decision, show the triggering rule, verdict, bounded reason, and any notification or tighter-review decision. |
+| `rationale` and `sourceReviews` | The brief decision basis and IDs of earlier search reviews supplied as evidence. Match each ID to the earlier review and tool result in the same Trajectory. |
 | Result and redaction metadata | The source reference and extracted snapshot digest, the withheld spans or passage IDs in that snapshot, the reason for each omission, and the digest of what the parent received after hooks. |
 | Evidence availability | Whether the original was retained, withheld by policy, or expired. An authorized reviewer can follow a protected evidence reference when it exists. |
 
@@ -282,6 +283,36 @@ stay separate from the task that can authorize a request. For an admitted schedu
 agent run, the runtime supplies the saved instruction under its execution owner.
 The event payload remains data. SECURITY receives the already-granted tool name
 and evaluates the specific outbound request against that task and policy.
+
+During a run, a follow-up search can carry a matching excerpt from an earlier
+released search result. For example, a local-news search might establish that
+a district includes the suburb named in the schedule. A subsequent search for
+the district's election result can then be reviewed with that evidence. Opening
+a matching result URL also carries its search provenance. SECURITY can allow a
+relevant public fetch without a human prompt. It still reviews the proposed
+destination and any outbound disclosure.
+
+The runtime retains a bounded set of typed search hits after recording the
+final tool result. A withheld, redacted or hook-rewritten result supplies no
+link provenance. A changed search policy discards earlier evidence. Trajectory
+records the gate's decision basis and the audit IDs of the earlier releases
+used for review. Review context is local to the active execution.
+
+An operator can block a domain and its subdomains with a deployment rule:
+
+```yaml
+plowshare:
+  fetch:
+    denied-domains:
+      - domain: blocked.example
+        reason: Known phishing destination
+```
+
+The rule applies to the initial fetch and each redirect before contacting its
+destination. A previously allowed search, approved URL or user approval cannot
+override a blocked host. A redirect is reviewed independently of the search
+result that led to the original URL. The default domain list is empty.
+
 The script journal
 records held web output with its review receipt in the same write. Before a resumed
 script invokes `tool.post`, the runtime checks the receipt, policy and expiry again.

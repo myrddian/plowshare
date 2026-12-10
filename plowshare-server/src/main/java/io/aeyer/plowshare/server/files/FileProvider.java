@@ -112,6 +112,11 @@ public interface FileProvider extends FileMutations {
     return path.normalize();
   }
 
+  /** Whether reviewPath resolves links in the owning filesystem, beyond spelling the named path. */
+  default boolean verifiesCanonicalPaths() {
+    return false;
+  }
+
   /** The owner and exact workspace root established by server-side Personal routing. */
   record PersonalWorkspace(String owner, Path root) {
     /** The logical project root persisted for Personal and used by its server mirror. */
