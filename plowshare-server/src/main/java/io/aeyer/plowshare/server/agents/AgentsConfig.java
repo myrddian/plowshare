@@ -44,7 +44,6 @@ import io.aeyer.plowshare.server.fetch.FetchService;
 import io.aeyer.plowshare.server.files.AbsentPresence;
 import io.aeyer.plowshare.server.files.CommandIsolationProperties;
 import io.aeyer.plowshare.server.files.FileProvider;
-import io.aeyer.plowshare.server.files.FileProvider.PersonalWorkspace;
 import io.aeyer.plowshare.server.files.FileStores;
 import io.aeyer.plowshare.server.files.LocalProvider;
 import io.aeyer.plowshare.server.files.RemoteProvider;
@@ -87,7 +86,6 @@ import io.aeyer.plowshare.server.telemetry.FailureReporter;
 import io.aeyer.plowshare.server.todos.TodoBoard;
 import io.aeyer.plowshare.server.union.UnionRouting;
 import java.nio.file.Files;
-import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -574,6 +572,15 @@ public class AgentsConfig {
     return (home, grants, sessionId, owner) -> {
       if (!home.isGlobal() && owner != null)
         members.requireRole(home.project(), owner, ProjectRole.CONTRIBUTOR);
+      Optional<String> personalOwner =
+          home.isGlobal() ? Optional.empty() : projects.personalOwner(home.project());
+      if (personalOwner.isPresent()
+          || (!home.isGlobal() && home.project().startsWith("personal:"))) {
+        // Personal files belong to the account's server hub. A client claim only participates
+        // in Git sync; it cannot supply another root or bind this run to a Desktop session.
+        if (personalOwner.filter(account -> account.equals(owner)).isEmpty()) return List.of();
+        return List.of(unions.personalProvider(home.project(), grants, owner));
+      }
       // Conversion stays on the server. Source-capable remote clients
       // stream fenced bytes over the file WS; image storage uses the
       // run's Home. Older clients retain their existing text protocol.
@@ -590,9 +597,6 @@ public class AgentsConfig {
       } catch (ArchiveUnavailableException | ReadFailedException | ReadUnavailableException down) {
         permitted = false;
       }
-      Optional<String> personalOwner =
-          home.isGlobal() ? Optional.empty() : projects.personalOwner(home.project());
-      if (personalOwner.isPresent() && !personalOwner.get().equals(owner)) return List.of(local);
       Optional<Presence> serving =
           permitted && !home.isGlobal() ? presences.serving(home.project()) : Optional.empty();
       boolean separateCheckout =
@@ -612,29 +616,14 @@ public class AgentsConfig {
               : serving.map(Presence::session);
       Optional<Session> machine =
           rooting.flatMap(sessions::find).filter(session -> session.has(Role.FILE_PROVIDER));
-      Optional<Presence> selectedPresence = serving;
       Function<String, FileProvider> remoteFor =
           session -> {
             workspaceRuns.requires(session);
-            var personal =
-                selectedPresence
-                    .filter(claim -> session.equals(claim.session()))
-                    .flatMap(
-                        claim ->
-                            personalOwner
-                                .filter(
-                                    account ->
-                                        sessions
-                                            .accountOf(session)
-                                            .filter(account::equals)
-                                            .isPresent())
-                                .flatMap(account -> personalWorkspace(account, claim.root())));
-            return new RemoteProvider(channel, session, grants, home, images, personal);
+            return new RemoteProvider(channel, session, grants, home, images);
           };
       if (!home.isGlobal()) {
         Optional<List<FileProvider>> union =
-            unions.providers(
-                home.project(), grants, machine.map(Session::id), remoteFor, personalOwner);
+            unions.providers(home.project(), grants, machine.map(Session::id), remoteFor);
         if (union.isPresent()) {
           return union.get();
         }
@@ -686,16 +675,6 @@ public class AgentsConfig {
       // server does not hold has no claim to be in the set at all.
       return List.of(new AbsentPresence(home.project(), workspace.refusal()));
     };
-  }
-
-  private static Optional<PersonalWorkspace> personalWorkspace(String owner, String remoteRoot) {
-    try {
-      Path root = Path.of(remoteRoot);
-      return root.isAbsolute() ? Optional.of(new PersonalWorkspace(owner, root)) : Optional.empty();
-    } catch (InvalidPathException malformed) {
-      // A root this server cannot compare cannot establish standing read consent.
-      return Optional.empty();
-    }
   }
 
   private record ServerWorkspace(boolean rootedHere, String refusal) {}
@@ -1502,6 +1481,9 @@ public class AgentsConfig {
         projectId != null
             && presences
                 .rootedBy(session)
+                // The reserved Personal project is a sync checkout. Definitions, rules, skills
+                // and hooks come from its server resources even when that checkout is connected.
+                .filter(rooted -> !rooted.project().startsWith("personal:"))
                 .map(rooted -> projectId.equals(projects.id(rooted.project())))
                 .orElse(false);
   }

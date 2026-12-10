@@ -1,6 +1,7 @@
 package io.aeyer.plowshare.server.agents;
 
 import io.aeyer.plowshare.protocol.Home;
+import io.aeyer.plowshare.server.archive.ProjectRecord;
 import io.aeyer.plowshare.server.archive.ProjectStore;
 import io.aeyer.plowshare.server.session.Presence;
 import io.aeyer.plowshare.server.session.PresenceRegistry;
@@ -20,6 +21,7 @@ import java.util.Set;
  * <h2>The place, in {@code runProviders}' order</h2>
  *
  * <ol>
+ *   <li>Personal files live in the account’s server union. A checkout can synchronize that tree.
  *   <li>A connected machine roots the project: its presence names the machine and the root, and it
  *       counts only while its session holds the file channel — {@code runProviders}' own gate, so
  *       the note never promises a filesystem the tools will not reach.
@@ -84,10 +86,16 @@ public final class ProjectWhereabouts implements Whereabouts {
   }
 
   private String placeOf(String project) {
-    Optional<String> mirrored = unions.mirrorPlace(project);
+    // Personal ownership comes from the project row. A live checkout only participates in sync.
+    boolean personal =
+        project.startsWith("personal:") && projects.personalOwner(project).isPresent();
+    var mirrored = unions.mirrorPlace(project, personal);
     if (mirrored.isPresent()) {
-      return reachable(project, mirrored.get()) + unions.conflictNote(project);
+      var place = mirrored.orElseThrow();
+      return reachable(project, place.location()) + place.conflicts();
     }
+    if (personal)
+      return "The server workspace for this Personal project is unavailable, so its file tools cannot reach the project files.";
     Optional<Presence> served =
         presences
             .serving(project)
@@ -98,10 +106,7 @@ public final class ProjectWhereabouts implements Whereabouts {
                         .filter(session -> session.has(Role.FILE_PROVIDER))
                         .isPresent());
     var recorded = projects.find(project);
-    if (served.isPresent()
-        && recorded
-            .filter(io.aeyer.plowshare.server.archive.ProjectRecord::serverProject)
-            .isPresent()) {
+    if (served.isPresent() && recorded.filter(ProjectRecord::serverProject).isPresent()) {
       return "Project '"
           + project
           + "' has a server workspace at "

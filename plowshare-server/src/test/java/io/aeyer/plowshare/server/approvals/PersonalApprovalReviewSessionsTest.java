@@ -134,6 +134,86 @@ class PersonalApprovalReviewSessionsTest {
   }
 
   @Test
+  void reviews_link_only_recent_completed_actions_on_this_tasks_exact_file() {
+    var session = session();
+    var consent = new ApprovalReviews.Consent(true, false, false);
+    String file = "/project/draft.md";
+    for (int index = 0; index < 10; index++) {
+      var read = observedFile("read-" + index, file, ApprovalPolicy.Kind.FILE_READ);
+      assertEquals(ApprovalReviews.Action.ALLOW, session.review(read, consent).action());
+      session.requireCurrent(read);
+      session.completed(read);
+    }
+    session.completed(observedFile("unrelated", "/project/other", ApprovalPolicy.Kind.FILE_READ));
+    var edit = observedFile("edit", file, ApprovalPolicy.Kind.FILE_WRITE);
+    output.set("{\"outcome\":\"REJECT\",\"reason\":\"Current operation is outside the task.\"}");
+    assertEquals(ApprovalReviews.Action.REJECT, session.review(edit, consent).action());
+    String evidence = securityEvidence.get();
+    assertTrue(evidence.contains("read-9"));
+    assertTrue(evidence.contains("read-2"));
+    assertFalse(evidence.contains("read-1"));
+    assertFalse(evidence.contains("unrelated"));
+    assertThrows(WorkspaceRefusedException.class, () -> session.requireCurrent(edit));
+    var otherSession = session();
+    otherSession.review(edit, consent);
+    assertFalse(securityEvidence.get().contains("read-9"));
+  }
+
+  private static OperationApprovalReview.Request observedFile(
+      String call, String path, ApprovalPolicy.Kind kind) {
+    return new OperationApprovalReview.Request(
+        "project",
+        "local",
+        List.of(),
+        "/project",
+        "{}",
+        call,
+        kind,
+        List.of(path),
+        Optional.empty(),
+        false,
+        path,
+        null);
+  }
+
+  @Test
+  void command_review_requires_the_same_command_directory_input_and_timeout() {
+    var session = session();
+    var consent = new ApprovalReviews.Consent(true, false, false);
+    var first = command("first-command", "status", null, 20);
+    assertEquals(ApprovalReviews.Action.ALLOW, session.review(first, consent).action());
+    session.requireCurrent(first);
+    session.completed(first);
+    session.review(command("second", "status", null, 20), consent);
+    assertTrue(securityEvidence.get().contains("first-command"));
+    for (var other :
+        List.of(
+            command("other", "diff", null, 20),
+            command("other", "status", "input", 20),
+            command("other", "status", null, 30))) {
+      session.review(other, consent);
+      assertFalse(securityEvidence.get().contains("first-command"));
+    }
+  }
+
+  private static OperationApprovalReview.Request command(
+      String call, String verb, String stdin, long seconds) {
+    return new OperationApprovalReview.Request(
+        "project",
+        "local",
+        List.of("git", verb),
+        "/project",
+        stdin,
+        call,
+        ApprovalPolicy.Kind.COMMAND,
+        List.of(),
+        Optional.empty(),
+        false,
+        null,
+        Duration.ofSeconds(seconds));
+  }
+
+  @Test
   void a_saved_schedule_supplies_intent_for_an_exact_personal_mirror_edit() {
     String instruction = "Update /personal/Out/scheduled-brief.md.";
     var session = scheduledSession("sam", instruction);

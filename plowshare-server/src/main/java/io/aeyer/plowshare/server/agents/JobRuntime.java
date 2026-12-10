@@ -6140,6 +6140,9 @@ public final class JobRuntime {
                                     + decision.policyRevision()
                                     + "; matched rules "
                                     + decision.matchedRules()
+                                    + (intent.priorActions().isEmpty()
+                                        ? ""
+                                        : "; prior completed calls " + intent.priorActions())
                                     + ". "
                                     + decision.reason()
                                     + (decision.security() == null

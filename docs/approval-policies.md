@@ -225,7 +225,26 @@ paths, cwd and input hash. Automated decisions, other users and legacy command
 judge rows do not create history. A history match supplies eligibility; SECURITY
 and Auto's bot still apply.
 
+A separate per-run record helps reviewers understand related work. For example,
+a review of an edit can cite a successful read of the same canonical file.
+The review diagnostic names the completed calls it used. The runtime keeps the
+latest 64 observed operations and supplies up to eight matching call IDs and
+operation kinds. Prior file contents, command output and arguments stay out of
+this record. File evidence requires a provider that can verify the canonical
+path. A prior server command matches on its provider, canonical working
+directory, arguments, input digest and timeout. Each new action still goes
+through its own approval policy.
+
 ## Coverage boundaries
+
+The runtime invokes a tool-free SECURITY reviewer at specific tool boundaries.
+For `web_search` and `web_fetch`, it reviews the proposed outbound request.
+The web result also passes through a filter. A flagged result can invoke a second
+model review before the caller sees it. The operation approval pipeline covers
+`file_read`, `file_edit`, `file_delete`, `file_move` and `run` under the
+account's policy. Other tools use their own grants, hooks and authority checks.
+The presence of a tool call in Trajectory alone does not indicate a SECURITY
+model call. See the [web request lifecycle](web-tool-security-design.md#request-lifecycle).
 
 Native acceptance sets and stage checks retain their existing approval pipeline.
 Discovery, metadata and code-map reads are outside direct file review. This is

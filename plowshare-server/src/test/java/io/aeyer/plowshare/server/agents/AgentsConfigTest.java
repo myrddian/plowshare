@@ -70,9 +70,11 @@ import io.aeyer.plowshare.server.llm.dispatch.LlmException;
 import io.aeyer.plowshare.server.llm.dispatch.Sampling;
 import io.aeyer.plowshare.server.llm.dispatch.ToolSchema;
 import io.aeyer.plowshare.server.llm.dispatch.UnknownSpecifierException;
+import io.aeyer.plowshare.server.personal.PersonalSpaces;
 import io.aeyer.plowshare.server.relay.RelayPublishing;
 import io.aeyer.plowshare.server.requests.RequestProjects;
 import io.aeyer.plowshare.server.search.SearchService;
+import io.aeyer.plowshare.server.session.Presence;
 import io.aeyer.plowshare.server.session.PresenceRegistry;
 import io.aeyer.plowshare.server.session.SessionRegistry;
 import io.aeyer.plowshare.server.todos.TodoBoard;
@@ -127,6 +129,23 @@ class AgentsConfigTest {
           "Four, since the timeout change.",
           "claude",
           "a session");
+
+  @Test
+  void personal_checkout_does_not_supply_workspace_resources_but_an_ordinary_root_still_does() {
+    var projects = mock(ProjectStore.class);
+    var presences = new PresenceRegistry();
+    String personal = PersonalSpaces.name("alice");
+    when(projects.id(personal)).thenReturn(7L);
+    when(projects.id("story")).thenReturn(8L);
+    var eligible = AgentsConfig.sessionRoots(projects, presences);
+
+    presences.declare(new Presence("checkout", "laptop", "/workspace/personal", personal));
+    assertFalse(eligible.test(7L, "checkout"));
+    presences.withdraw("checkout");
+    presences.declare(new Presence("checkout", "laptop", "/workspace/story", "story"));
+    assertTrue(eligible.test(8L, "checkout"));
+    assertFalse(eligible.test(7L, "checkout"));
+  }
 
   /**
    * Everything the agent layer needs from the rest of the server, mocked.

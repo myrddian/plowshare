@@ -86,6 +86,25 @@ class UnionFramesTest {
   }
 
   @Test
+  void enabling_from_a_checkout_cannot_replace_unprovisioned_personal_history() throws Exception {
+    String project = "personal:656e7a6f";
+    presences.declare(new Presence("s1", "laptop", "/personal", project));
+    when(unions.find(project))
+        .thenReturn(
+            Optional.of(
+                new UnionStore.Union(
+                    7L, project, "laptop", "/personal", null, List.of(), List.of())));
+    Hub hub = hubs.of(project).orElseThrow();
+    hub.create();
+    Files.writeString(hub.tree().resolve("kept.txt"), "saved");
+    var head = hub.commitTree(Hub.SERVER_AUTHOR, "saved on server");
+    assertNotEquals(
+        Code.OK, ask(FrameTypes.UNION_ENABLE, "{\"project\": \"" + project + "\"}", ENZO).code());
+    assertEquals(head, hub.main());
+    assertEquals("saved", Files.readString(hub.tree().resolve("kept.txt")));
+  }
+
+  @Test
   void ready_with_a_commit_the_hub_does_not_hold_is_a_conflict() {
     ask(FrameTypes.UNION_ENABLE, "{\"project\": \"ledger\"}", ENZO);
     Outcome outcome =

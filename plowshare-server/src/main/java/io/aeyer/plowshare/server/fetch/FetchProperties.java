@@ -135,6 +135,23 @@ public class FetchProperties {
    */
   private List<String> allowPrivate = List.of();
 
+  private List<FetchDomainPolicy.Rule> deniedDomains = List.of();
+  private FetchDomainPolicy domainPolicy = FetchDomainPolicy.empty();
+
+  public List<FetchDomainPolicy.Rule> getDeniedDomains() {
+    return deniedDomains;
+  }
+
+  public void setDeniedDomains(List<FetchDomainPolicy.Rule> rules) {
+    var validated = new FetchDomainPolicy(rules);
+    deniedDomains = List.copyOf(rules);
+    domainPolicy = validated;
+  }
+
+  FetchDomainPolicy domainPolicy() {
+    return domainPolicy;
+  }
+
   /**
    * The no-arg constructor Spring uses to build this bean before binding it — {@code
    * JavaBeanBinder} needs one, and {@link #FetchProperties(RuntimeConfig)} below is a second

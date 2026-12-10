@@ -8,13 +8,16 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
 
 import io.aeyer.plowshare.server.hooks.Deadline;
 import io.aeyer.plowshare.server.net.WebRequestWork;
+import io.aeyer.plowshare.server.search.SearchProperties;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.Proxy;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -134,6 +137,40 @@ class BuiltinFetcherTest {
         assertEquals(allowed, allowing(remote).fetch(first, work).isOk());
         assertEquals(List.of(destination), checked);
         assertEquals(allowed ? 2 : 1, remote.getRequestCount());
+      }
+    }
+  }
+
+  @Test
+  void dangerous_destination_is_never_dialled_even_if_it_is_allowlisted_and_review_allows_it()
+      throws Exception {
+    try (var remote = new MockWebServer()) {
+      remote.start();
+      int port = remote.getPort();
+      var allowed =
+          FetchAllowlist.parse(List.of("news.example:" + port, "malware.example:" + port));
+      var props = new FetchProperties();
+      props.setDeniedDomains(
+          List.of(new FetchDomainPolicy.Rule("malware.example", "Known malware")));
+      var search = new SearchProperties();
+      search.setIgnoredDomains("malware.example");
+      var base =
+          new OkHttpClient.Builder().dns(host -> List.of(InetAddress.getLoopbackAddress())).build();
+      var fetcher = FetchConfig.guardedFetcher(base, allowed, TIMEOUT, props.domainPolicy());
+      var service =
+          new FetchService(fetcher, mock(FetchedPageStore.class), props, search, Clock.systemUTC());
+      String blocked = "http://malware.example:" + port + "/target";
+      assertFalse(fetcher.fetch(blocked).isOk());
+      assertEquals(0, remote.getRequestCount());
+      for (boolean managed : List.of(false, true)) {
+        remote.enqueue(redirectTo(blocked));
+        String original = "http://news.example:" + port + "/entry";
+        var observed = new ArrayList<String>();
+        var work = new WebRequestWork(Deadline.after(TIMEOUT), () -> false, observed::add);
+        var answer = managed ? service.read(original, 0, work) : service.read(original, 0);
+        assertTrue(answer.refusal().contains("denied by deployment policy"), answer.refusal());
+        assertEquals(managed ? List.of(blocked) : List.of(), observed);
+        assertEquals(managed ? 2 : 1, remote.getRequestCount());
       }
     }
   }

@@ -147,6 +147,7 @@ public class BuiltinFetcher implements PageFetcher {
   private final Map<FetchAllowlist.Entry, OkHttpClient> exempt;
   private final FetchAllowlist allowlist;
   private final Duration timeout;
+  private final FetchDomainPolicy domains;
 
   /**
    * Built only by {@code FetchConfig.guardedFetcher}, which derives every client here once from the
@@ -163,11 +164,13 @@ public class BuiltinFetcher implements PageFetcher {
       OkHttpClient strict,
       Map<FetchAllowlist.Entry, OkHttpClient> exempt,
       FetchAllowlist allowlist,
-      Duration timeout) {
+      Duration timeout,
+      FetchDomainPolicy domains) {
     this.strict = strict;
     this.exempt = Map.copyOf(exempt);
     this.allowlist = allowlist;
     this.timeout = timeout;
+    this.domains = domains;
   }
 
   @Override
@@ -192,6 +195,13 @@ public class BuiltinFetcher implements PageFetcher {
       long deadline = System.nanoTime() + timeout.toNanos();
       hop = parsed;
       for (int followed = 0; ; followed++) {
+        // A permissive reviewer or an unmanaged caller cannot override deployment policy.
+        if (domains.denial(hop).isPresent()) {
+          // The requesting run owns its audit of redirect decisions, including a denied literal.
+          if (followed > 0 && work != null) work.permitsRedirect(hop.toString());
+          return FetchAnswer.failed(
+              url, FetchFailure.FETCH_FAILED, "Fetch destination denied by deployment policy.");
+        }
         Optional<AddressPolicy.Tier> early = refusedLiteral(hop);
         if (early.isPresent()) {
           return refused(url, hop, early.get());

@@ -8,6 +8,7 @@ import io.aeyer.plowshare.protocol.Home;
 import io.aeyer.plowshare.protocol.Span;
 import io.aeyer.plowshare.protocol.Window;
 import io.aeyer.plowshare.server.files.FileProvider;
+import io.aeyer.plowshare.server.files.LocalProvider;
 import io.aeyer.plowshare.server.files.ProviderRouter;
 import io.aeyer.plowshare.server.files.RemoteProvider;
 import io.aeyer.plowshare.server.files.WorkspaceRefusedException;
@@ -43,7 +44,18 @@ public final class Commands {
       FileProvider provider,
       String side,
       EnvironmentFile.Side allowed,
-      String offBecause) {
+      String offBecause,
+      boolean canonicalServerCwd) {
+    public Placed(
+        List<String> argv,
+        Path cwd,
+        FileProvider provider,
+        String side,
+        EnvironmentFile.Side allowed,
+        String offBecause) {
+      this(argv, cwd, provider, side, allowed, offBecause, false);
+    }
+
     public Placed {
       argv = List.copyOf(argv);
     }
@@ -276,7 +288,8 @@ public final class Commands {
               + " no filesystem; a job that runs commands runs in a project");
     }
     Path where = cwd != null ? cwd : firstRoot(router, home);
-    FileProvider provider = router.providerFor(home, where);
+    var target = router.commandTarget(home, where);
+    FileProvider provider = target.provider();
     boolean local = provider instanceof RemoteProvider;
     String session = local ? ((RemoteProvider) provider).session() : null;
     Environments.Resolved resolved = environments.resolve(home.project(), session);
@@ -286,7 +299,8 @@ public final class Commands {
         provider,
         local ? EnvironmentFile.LOCAL : EnvironmentFile.SERVER,
         local ? resolved.local() : resolved.server(),
-        local ? resolved.localWhy() : resolved.serverWhy());
+        local ? resolved.localWhy() : resolved.serverWhy(),
+        provider instanceof LocalProvider && where.equals(target.scopePath()));
   }
 
   /**

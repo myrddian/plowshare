@@ -1,7 +1,9 @@
 package io.aeyer.plowshare.server.union;
 
 import io.aeyer.plowshare.server.files.FileProvider;
+import io.aeyer.plowshare.server.files.FileProvider.PersonalWorkspace;
 import io.aeyer.plowshare.server.files.Grant;
+import io.aeyer.plowshare.server.files.WorkspaceUnavailableException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
@@ -9,8 +11,8 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * The one decision a union adds to a run's filesystems: the client's live files once it is {@code
- * LIVE}, otherwise the server's copy. Spec §5.2. Exactly one provider either way, so {@code
+ * Personal files always use the server tree. Ordinary unions serve the client's files once it is
+ * {@code LIVE}, otherwise the server's copy. Spec §5.2. Exactly one provider either way, so {@code
  * ProviderRouter} never sees two claiming a root.
  */
 public final class UnionRouting {
@@ -27,12 +29,38 @@ public final class UnionRouting {
     this.gate = gate;
   }
 
+  /** The account owner is established by run admission. Personal never falls back to a client. */
+  public FileProvider personalProvider(String project, List<Grant> grants, String owner) {
+    Mirrored union =
+        mirrored(project)
+            .orElseThrow(
+                () ->
+                    new WorkspaceUnavailableException(
+                        "Personal files are unavailable on the server"));
+    Path logical = PersonalWorkspace.LOGICAL_ROOT;
+    Path recordedRoot = Path.of(union.union().workspace()).normalize();
+    // Older project metadata can name a machine root. Preserve its exclusions while
+    // exposing the same logical names as a newly provisioned Personal space.
+    List<Path> exclusions =
+        union.union().exclusions().stream()
+            .map(Path::of)
+            .map(Path::normalize)
+            .map(
+                path ->
+                    path.startsWith(recordedRoot)
+                        ? logical.resolve(recordedRoot.relativize(path))
+                        : path)
+            .filter(path -> path.startsWith(logical))
+            .toList();
+    return new MirrorProvider(
+        project, logical, exclusions, union.hub().tree(), gate, grants, Optional.of(owner));
+  }
+
   public Optional<List<FileProvider>> providers(
       String project,
       List<Grant> grants,
       Optional<String> servingSession,
-      Function<String, FileProvider> remoteFor,
-      Optional<String> personalOwner) {
+      Function<String, FileProvider> remoteFor) {
     Optional<Mirrored> mirrored = mirrored(project);
     if (mirrored.isEmpty()) {
       return Optional.empty();
@@ -50,34 +78,40 @@ public final class UnionRouting {
                 exclusions,
                 union.hub().tree(),
                 gate,
-                grants,
-                personalOwner)));
+                grants)));
   }
 
-  public Optional<String> mirrorPlace(String project) {
+  /** The file address and any conflicts reported for the same resolved workspace. */
+  public record MirrorPlace(String location, String conflicts) {}
+
+  public Optional<MirrorPlace> mirrorPlace(String project, boolean personal) {
     return mirrored(project)
-        .filter(m -> gate.state(project) != UnionGate.State.LIVE)
+        .filter(m -> personal || gate.state(project) != UnionGate.State.LIVE)
         .map(
-            m -> {
-              String synced = m.hub().lastClientCommitTime().map(Object::toString).orElse("never");
-              return "the server's copy of the files on the machine '"
-                  + m.union().machine()
-                  + "' at "
-                  + m.union().workspace()
-                  + ", last synced "
-                  + synced
-                  + " (changes made here reach '"
-                  + m.union().machine()
-                  + "' when it reconnects)";
-            });
+            m ->
+                new MirrorPlace(
+                    personal
+                        ? "in the server-owned Personal workspace at "
+                            + PersonalWorkspace.LOGICAL_ROOT
+                        : mirrorLocation(m),
+                    conflictNote(m.union().projectId())));
   }
 
-  public String conflictNote(String project) {
-    Optional<Mirrored> mirrored = mirrored(project);
-    if (mirrored.isEmpty()) {
-      return "";
-    }
-    List<UnionStore.Conflict> open = unions.open(mirrored.get().union().projectId());
+  private static String mirrorLocation(Mirrored mirrored) {
+    String synced = mirrored.hub().lastClientCommitTime().map(Object::toString).orElse("never");
+    return "the server's copy of the files on the machine '"
+        + mirrored.union().machine()
+        + "' at "
+        + mirrored.union().workspace()
+        + ", last synced "
+        + synced
+        + " (changes made here reach '"
+        + mirrored.union().machine()
+        + "' when it reconnects)";
+  }
+
+  private String conflictNote(long projectId) {
+    List<UnionStore.Conflict> open = unions.open(projectId);
     if (open.isEmpty()) {
       return "";
     }

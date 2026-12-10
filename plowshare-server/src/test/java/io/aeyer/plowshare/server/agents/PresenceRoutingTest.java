@@ -5,8 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.aeyer.plowshare.protocol.FileReply;
@@ -17,7 +17,6 @@ import io.aeyer.plowshare.server.archive.ProjectMembers;
 import io.aeyer.plowshare.server.archive.ProjectRecord;
 import io.aeyer.plowshare.server.archive.ProjectStore;
 import io.aeyer.plowshare.server.files.FileProvider;
-import io.aeyer.plowshare.server.files.FileProvider.PersonalWorkspace;
 import io.aeyer.plowshare.server.files.Grant;
 import io.aeyer.plowshare.server.files.Mode;
 import io.aeyer.plowshare.server.files.ProviderRouter;
@@ -39,7 +38,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -103,25 +101,26 @@ class PresenceRoutingTest {
   private final Recording channel = new Recording();
 
   @Test
-  void personal_read_evidence_requires_the_owners_serving_session_and_exact_root()
-      throws Exception {
+  void personal_uses_the_server_before_during_and_after_desktop_presence() {
     Home personal = Home.of(PersonalSpaces.name("alice"));
     String project = personal.project();
-    Path root = serverSide.toRealPath().resolve("personal");
-    Path extra = serverSide.toRealPath().resolve("personal-extra");
-    sessions.attach("client", Role.FILE_PROVIDER, new Object(), "alice");
-    presences.declare(new Presence("client", "laptop", root.toString(), project));
     var projects = mock(ProjectStore.class);
     when(projects.personalOwner(project)).thenReturn(Optional.of("alice"));
-    var members = mock(ProjectMembers.class);
-    when(members.mayWork(project, "alice")).thenReturn(true);
-    var roots = new AtomicReference<>(List.of(root.toString()));
-    SessionChannel bound = (session, request) -> FileReply.listed(request.id(), roots.get());
+    var unions = mock(UnionRouting.class);
+    var mirror = mock(FileProvider.class);
+    when(unions.personalProvider(project, READ, "alice")).thenReturn(mirror);
     var transport = mock(SessionChannel.class);
-    when(transport.bound("client")).thenReturn(bound);
-    when(transport.ask(eq("client"), any()))
-        .thenAnswer(call -> bound.ask("client", call.getArgument(1)));
+    var members = mock(ProjectMembers.class);
     var providers =
+        new AgentsConfig()
+            .runProviders(
+                projects, transport, sessions, presences, ImageStore.NONE, unions, members);
+    assertEquals(List.of(mirror), providers.forRun(personal, READ, null, "alice"));
+    sessions.attach("client", Role.FILE_PROVIDER, new Object(), "alice");
+    presences.declare(new Presence("client", "laptop", serverSide.toString(), project));
+    assertEquals(List.of(mirror), providers.forRun(personal, READ, "client", "alice"));
+    assertTrue(providers.forRun(personal, READ, "client", "bob").isEmpty());
+    var unavailable =
         new AgentsConfig()
             .runProviders(
                 projects,
@@ -131,39 +130,14 @@ class PresenceRoutingTest {
                 ImageStore.NONE,
                 UnionRouting.NONE,
                 members);
-    var router = new ProviderRouter(home -> providers.forRun(home, READ, null, "alice"));
-    Path preferences = root.resolve("Resources/personal/preferences.md");
-    assertEquals(
-        Optional.of(new PersonalWorkspace("alice", root)),
-        router.readTarget(personal, preferences).personalWorkspace());
-
-    Path alias = PersonalWorkspace.LOGICAL_ROOT.resolve("Resources/personal/preferences.md");
-    assertEquals(preferences, router.targetFor(personal, alias).path());
-    assertTrue(router.readTarget(personal, alias).personalWorkspace().isEmpty());
-    assertTrue(
-        router
-            .mutationTarget(personal, PersonalWorkspace.LOGICAL_ROOT.resolve("security.md"))
-            .securityFile());
     assertThrows(
-        WorkspaceRefusedException.class,
-        () -> router.targetFor(personal, PersonalWorkspace.LOGICAL_ROOT.resolve("../outside.md")));
-
-    roots.set(List.of(root.toString(), extra.toString()));
-    assertTrue(router.readTarget(personal, preferences).personalWorkspace().isEmpty());
-    assertTrue(
-        router.readTarget(personal, extra.resolve("preferences.md")).personalWorkspace().isEmpty());
-    assertThrows(
-        WorkspaceRefusedException.class,
-        () -> router.readTarget(personal, root.resolve("../unbound/preferences.md")));
-    assertThrows(WorkspaceRefusedException.class, () -> router.targetFor(personal, alias));
-
-    roots.set(List.of(root.toString()));
+        WorkspaceUnavailableException.class,
+        () -> unavailable.forRun(personal, READ, "client", "alice"));
     presences.withdraw("client");
-    sessions.attach("other", Role.FILE_PROVIDER, new Object(), "bob");
-    presences.declare(new Presence("other", "laptop", root.toString(), project));
-    when(transport.bound("other")).thenReturn(bound);
-    assertTrue(router.readTarget(personal, preferences).personalWorkspace().isEmpty());
-    assertThrows(WorkspaceRefusedException.class, () -> router.readTarget(personal, alias));
+    assertEquals(List.of(mirror), providers.forRun(personal, READ, null, "alice"));
+    when(projects.personalOwner(project)).thenReturn(Optional.empty());
+    assertTrue(providers.forRun(personal, READ, "client", "alice").isEmpty());
+    verifyNoInteractions(transport);
   }
 
   // --- the feature ---------------------------------------------------------

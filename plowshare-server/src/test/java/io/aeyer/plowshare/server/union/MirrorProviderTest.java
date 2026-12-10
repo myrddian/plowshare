@@ -2,6 +2,9 @@ package io.aeyer.plowshare.server.union;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.aeyer.plowshare.protocol.Found;
@@ -10,11 +13,17 @@ import io.aeyer.plowshare.protocol.Window;
 import io.aeyer.plowshare.server.data.DataLayout;
 import io.aeyer.plowshare.server.files.Grant;
 import io.aeyer.plowshare.server.files.WorkspaceRefusedException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
+import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.Repository;
+import org.eclipse.jgit.revwalk.RevWalk;
+import org.eclipse.jgit.treewalk.TreeWalk;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -91,6 +100,80 @@ class MirrorProviderTest {
     assertThrows(
         WorkspaceRefusedException.class,
         () -> mirror.read(WORKSPACE.resolve("escape"), new Window(0, 1)));
+  }
+
+  @Test
+  void personal_writes_seed_an_empty_hub_and_advance_live_history() throws Exception {
+    Files.delete(hub.tree().resolve("src/a.ts"));
+    MirrorProvider personal =
+        new MirrorProvider(
+            "ledger",
+            WORKSPACE,
+            List.of(WORKSPACE.resolve("private")),
+            hub.tree(),
+            gate,
+            List.of(readWrite()),
+            Optional.of("owner"));
+    Path file = WORKSPACE.resolve("report.txt");
+    assertEquals(Optional.empty(), hub.main());
+    personal.create(file, "first");
+    String first = hub.main().orElseThrow();
+    gate.begin("ledger", "laptop");
+    gate.ready("ledger", "laptop", first);
+    personal.edit(file, "first", "second");
+    String edited = hub.main().orElseThrow();
+    assertNotEquals(first, edited);
+    assertThrows(WorkspaceRefusedException.class, () -> mirror.write(file, "stale"));
+    assertThrows(
+        WorkspaceRefusedException.class,
+        () -> personal.write(WORKSPACE.resolve("private/key"), "secret"));
+    assertThrows(
+        WorkspaceRefusedException.class,
+        () -> personal.write(hub.tree().resolve("server-spelling.txt"), "wrong root"));
+    assertFalse(Files.exists(hub.tree().resolve("server-spelling.txt")));
+    assertEquals(edited, hub.main().orElseThrow());
+
+    // A reconnecting client that still advertises the original tip must fetch the new commit.
+    gate.begin("ledger", "laptop");
+    assertThrows(IllegalStateException.class, () -> gate.ready("ledger", "laptop", first));
+    gate.ready("ledger", "laptop", edited);
+    assertEquals("second", Files.readString(hub.tree().resolve("report.txt")));
+    personal.move(file, WORKSPACE.resolve("moved.txt"));
+    String moved = hub.main().orElseThrow();
+    assertNotEquals(edited, moved);
+    personal.delete(WORKSPACE.resolve("moved.txt"));
+    assertNotEquals(moved, hub.main().orElseThrow());
+    assertEquals(hub.main(), hub.treeAt());
+  }
+
+  @Test
+  void explicit_personal_changes_are_committed_even_when_git_ignores_the_directory()
+      throws Exception {
+    Files.writeString(hub.tree().resolve(".gitignore"), "output/\n");
+    Files.createDirectories(hub.tree().resolve("output"));
+    Files.writeString(hub.tree().resolve("output/unrelated.txt"), "private");
+    MirrorProvider personal =
+        new MirrorProvider(
+            "ledger",
+            WORKSPACE,
+            List.of(),
+            hub.tree(),
+            gate,
+            List.of(readWrite()),
+            Optional.of("owner"));
+    personal.write(WORKSPACE.resolve("output/result.txt"), "requested");
+    try (Repository repo = hub.openBare();
+        RevWalk walk = new RevWalk(repo)) {
+      var tree = walk.parseCommit(ObjectId.fromString(hub.main().orElseThrow())).getTree();
+      try (TreeWalk found = TreeWalk.forPath(repo, "output/result.txt", tree)) {
+        assertNotNull(found);
+        assertEquals(
+            "requested",
+            new String(repo.open(found.getObjectId(0)).getBytes(), StandardCharsets.UTF_8));
+      }
+      assertNull(TreeWalk.forPath(repo, "output/unrelated.txt", tree));
+      assertNull(TreeWalk.forPath(repo, ".gitignore", tree));
+    }
   }
 
   @Test

@@ -1,11 +1,13 @@
 package io.aeyer.plowshare.server.union;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.aeyer.plowshare.protocol.Home;
+import io.aeyer.plowshare.protocol.Window;
 import io.aeyer.plowshare.server.data.DataLayout;
 import io.aeyer.plowshare.server.files.FileProvider;
 import io.aeyer.plowshare.server.files.FileProvider.PersonalWorkspace;
@@ -13,6 +15,7 @@ import io.aeyer.plowshare.server.files.Grant;
 import io.aeyer.plowshare.server.files.Mode;
 import io.aeyer.plowshare.server.files.ProviderRouter;
 import io.aeyer.plowshare.server.files.Scope;
+import io.aeyer.plowshare.server.files.WorkspaceRefusedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -93,39 +96,75 @@ class UnionRoutingTest {
   @Test
   void a_project_that_is_not_a_union_is_left_to_the_existing_rules() {
     when(unions.find("other")).thenReturn(Optional.empty());
-    assertTrue(
-        routing
-            .providers("other", List.of(), Optional.empty(), s -> remote, Optional.empty())
-            .isEmpty());
+    assertTrue(routing.providers("other", List.of(), Optional.empty(), s -> remote).isEmpty());
   }
 
   @Test
   void with_no_client_the_mirror_serves() {
     List<FileProvider> providers =
-        routing
-            .providers("ledger", List.of(), Optional.empty(), s -> remote, Optional.empty())
-            .orElseThrow();
+        routing.providers("ledger", List.of(), Optional.empty(), s -> remote).orElseThrow();
     assertEquals(1, providers.size());
     assertEquals(MirrorProvider.NAME, providers.get(0).name());
   }
 
   @Test
   void a_personal_mirror_identifies_its_own_root_for_reviewed_reads() {
-    var providers =
-        routing
-            .providers(
-                "ledger",
-                List.of(new Grant(Scope.WORKSPACE, Mode.READ)),
-                Optional.empty(),
-                s -> remote,
-                Optional.of("alice"))
-            .orElseThrow();
-    Path root = Path.of(ENABLED.workspace());
-    assertEquals(
-        Optional.of(new PersonalWorkspace("alice", root)),
-        new ProviderRouter(home -> providers)
-            .readTarget(Home.of("ledger"), root.resolve("a.txt"))
-            .personalWorkspace());
+    var router =
+        new ProviderRouter(
+            home ->
+                List.of(
+                    routing.personalProvider(
+                        home.project(), List.of(new Grant(Scope.WORKSPACE, Mode.READ)), "alice")));
+    Runnable check =
+        () -> {
+          Path root = PersonalWorkspace.LOGICAL_ROOT;
+          var target = router.readTarget(Home.of("ledger"), root.resolve("a.txt"));
+          assertEquals(root.resolve("a.txt"), target.target().path());
+          assertEquals(MirrorProvider.NAME, target.target().provider().name());
+          assertEquals(
+              List.of("x"),
+              target.target().provider().read(target.target().path(), new Window(0, 1)).lines());
+          assertEquals(
+              Optional.of(new PersonalWorkspace("alice", root)), target.personalWorkspace());
+          assertTrue(
+              router.mutationTarget(Home.of("ledger"), root.resolve("security.md")).securityFile());
+          assertThrows(
+              WorkspaceRefusedException.class,
+              () -> router.readTarget(Home.of("ledger"), Path.of(ENABLED.workspace(), "a.txt")));
+          assertThrows(
+              WorkspaceRefusedException.class,
+              () -> router.targetFor(Home.of("ledger"), root.resolve("../outside.md")));
+        };
+    check.run();
+    gate.begin("ledger", "s1");
+    check.run();
+    gate.ready("ledger", "s1", hubMain());
+    check.run();
+    gate.sessionClosed("s1");
+    check.run();
+  }
+
+  @Test
+  void personal_keeps_exclusions_from_both_root_spellings() {
+    for (String excluded : List.of(ENABLED.workspace() + "/a.txt", "/personal/a.txt")) {
+      when(unions.find("ledger"))
+          .thenReturn(
+              Optional.of(
+                  new UnionStore.Union(
+                      7L,
+                      "ledger",
+                      "laptop",
+                      ENABLED.workspace(),
+                      ENABLED.since(),
+                      List.of(),
+                      List.of(excluded))));
+      var provider =
+          routing.personalProvider(
+              "ledger", List.of(new Grant(Scope.WORKSPACE, Mode.READ)), "alice");
+      assertThrows(
+          WorkspaceRefusedException.class,
+          () -> provider.read(Path.of("/personal/a.txt"), new Window(0, 1)));
+    }
   }
 
   @Test
@@ -134,7 +173,7 @@ class UnionRoutingTest {
     assertEquals(
         MirrorProvider.NAME,
         routing
-            .providers("ledger", List.of(), Optional.of("s1"), s -> remote, Optional.empty())
+            .providers("ledger", List.of(), Optional.of("s1"), s -> remote)
             .orElseThrow()
             .get(0)
             .name());
@@ -146,9 +185,7 @@ class UnionRoutingTest {
     gate.ready("ledger", "s1", hubMain());
     assertEquals(
         List.of(remote),
-        routing
-            .providers("ledger", List.of(), Optional.of("s1"), s -> remote, Optional.empty())
-            .orElseThrow());
+        routing.providers("ledger", List.of(), Optional.of("s1"), s -> remote).orElseThrow());
   }
 
   @Test
@@ -158,18 +195,21 @@ class UnionRoutingTest {
             List.of(
                 new UnionStore.Conflict(
                     1, "src/a.ts", null, "o", "t", "nightly-bot", "run_1", Instant.now())));
-    String place = routing.mirrorPlace("ledger").orElseThrow();
-    assertTrue(place.contains("server's copy"), place);
-    assertTrue(place.contains("laptop"), place);
-    assertTrue(routing.conflictNote("ledger").contains("src/a.ts"));
-    assertTrue(routing.conflictNote("ledger").contains("nightly-bot"));
+    var place = routing.mirrorPlace("ledger", false).orElseThrow();
+    assertTrue(place.location().contains("server's copy"), place.location());
+    assertTrue(place.location().contains("laptop"), place.location());
+    assertTrue(place.conflicts().contains("src/a.ts"));
+    assertTrue(place.conflicts().contains("nightly-bot"));
   }
 
   @Test
   void a_live_union_is_not_described_as_a_mirror() {
     gate.begin("ledger", "s1");
     gate.ready("ledger", "s1", hubMain());
-    assertTrue(routing.mirrorPlace("ledger").isEmpty());
+    assertTrue(routing.mirrorPlace("ledger", false).isEmpty());
+    assertEquals(
+        "in the server-owned Personal workspace at /personal",
+        routing.mirrorPlace("ledger", true).orElseThrow().location());
   }
 
   /**
@@ -181,12 +221,12 @@ class UnionRoutingTest {
    */
   @Test
   void the_sync_time_does_not_move_when_an_agent_commits() throws Exception {
-    String before = routing.mirrorPlace("ledger").orElseThrow();
+    var before = routing.mirrorPlace("ledger", false).orElseThrow();
     Hub hub = new Hubs(new DataLayout(data), name -> 7L).of("ledger").orElseThrow();
     Files.writeString(hub.tree().resolve("b.txt"), "y");
     hub.commitTree("nightly-bot", "run r2");
 
-    assertEquals(before, routing.mirrorPlace("ledger").orElseThrow());
+    assertEquals(before, routing.mirrorPlace("ledger", false).orElseThrow());
   }
 
   private String hubMain() {

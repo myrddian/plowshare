@@ -38,10 +38,13 @@ import io.aeyer.plowshare.server.files.WorkspaceCodeMap;
 import io.aeyer.plowshare.server.hooks.HookContext;
 import io.aeyer.plowshare.server.hooks.ToolPre;
 import io.aeyer.plowshare.server.images.ImageStore;
+import io.aeyer.plowshare.server.llm.accounting.UsageAttribution;
+import io.aeyer.plowshare.server.union.Hubs;
 import io.aeyer.plowshare.server.union.MirrorProvider;
 import io.aeyer.plowshare.server.union.UnionGate;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -159,6 +162,44 @@ class ReviewedFileToolTest {
     assertTrue(tool.run(args, home).contains("Keep summaries short"));
     verify(review).requireCurrent(any());
     assertEquals(2, routes.get());
+  }
+
+  @Test
+  void only_successful_file_operations_emit_a_completed_review_observation() throws Exception {
+    Path file = Files.writeString(root.toRealPath().resolve("draft"), "original");
+    var provider =
+        LocalProvider.over(
+            FileAccess.of(List.of(root), List.of()),
+            List.of(new Grant(Scope.WORKSPACE, Mode.WRITE)));
+    var router = new ProviderRouter(at -> List.of(provider));
+    var reads = new FileTools.Reads(mock(WorkspaceCodeMap.class));
+    var reader = tool(FileTools.READ_NAME, router, reads);
+    var editor = tool(FileTools.EDIT_NAME, router, reads);
+    when(review.review(any(), any())).thenReturn(decision(ApprovalReviews.Action.ALLOW));
+    reader.calledAs("read-original");
+    String read = "{\"path\":\"" + file + "\"}";
+    assertFalse(gate(reader, read).isDenied());
+    reader.runResult(read, home, UsageAttribution.LEGACY);
+    verify(review)
+        .completed(
+            argThat(
+                r ->
+                    r.call().equals("read-original") && file.toString().equals(r.canonicalFile())));
+
+    String edit = "{\"path\":\"" + file + "\",\"old\":\"original\",\"new\":\"updated\"}";
+    editor.calledAs("edit-original");
+    assertFalse(gate(editor, edit).isDenied());
+    editor.run(edit, home);
+    assertEquals("updated", Files.readString(file));
+    verify(review)
+        .completed(
+            argThat(
+                r ->
+                    r.call().equals("edit-original") && file.toString().equals(r.canonicalFile())));
+    editor.calledAs("failed-edit");
+    assertFalse(gate(editor, edit).isDenied());
+    editor.run(edit, home);
+    verify(review, never()).completed(argThat(r -> r.call().equals("failed-edit")));
   }
 
   @ParameterizedTest
@@ -453,7 +494,12 @@ class ReviewedFileToolTest {
             workspace,
             List.of(),
             root,
-            mock(UnionGate.class),
+            new UnionGate(
+                mock(Hubs.class),
+                ignored -> {},
+                Instant::now,
+                Duration.ofSeconds(1),
+                Duration.ofSeconds(2)),
             List.of(new Grant(Scope.WORKSPACE, Mode.WRITE)),
             Optional.of("owner"));
     var tool = tool(FileTools.EDIT_NAME, new ProviderRouter(at -> List.of(mirror)));

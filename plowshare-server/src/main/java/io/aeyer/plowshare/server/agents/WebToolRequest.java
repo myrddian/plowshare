@@ -5,16 +5,26 @@ import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import io.aeyer.plowshare.protocol.search.Hit;
 import io.aeyer.plowshare.protocol.search.Verb;
 import io.aeyer.plowshare.server.agents.ToolArguments.BadArguments;
 import java.net.URI;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /** Validated post-hook operation and optional, one-use clarification evidence. */
 record WebToolRequest(Operation operation, String challenge, String justification) {
   /** Provider refusal text is never submitted to the security monitor as web evidence. */
-  record Result(String text, boolean hasEvidence) {}
+  record Result(String text, boolean hasEvidence, List<Hit> hits) {
+    Result {
+      hits = List.copyOf(hits);
+    }
+
+    Result(String text, boolean hasEvidence) {
+      this(text, hasEvidence, List.of());
+    }
+  }
 
   sealed interface Operation permits Search, Fetch {
     Verb verb();

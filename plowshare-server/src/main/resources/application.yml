@@ -1159,6 +1159,10 @@ plowshare:
     # (0.0.0.0/8, 169.254.169.254, multicast, reserved) is refused even here,
     # and an entry naming one of those literally refuses the boot.
     allow-private: ${PLOWSHARE_FETCH_ALLOW_PRIVATE:}
+    # Deployment security rules for initial hosts and redirects. Each entry requires
+    # a domain (also covers its subdomains) and a single-line reason for the audit.
+    # For example: [{domain: "malware.example", reason: "Confirmed malware distribution"}]
+    denied-domains: []
   archive:
     # One filing operation, including Scribe and indexing. Search policy is separate.
     # unlimited is the default; 0 disables optional inference; positive caps actual requests.

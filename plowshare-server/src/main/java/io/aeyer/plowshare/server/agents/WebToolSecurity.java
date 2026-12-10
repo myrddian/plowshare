@@ -10,6 +10,7 @@ import io.aeyer.plowshare.server.agents.WebToolReviews.Context;
 import io.aeyer.plowshare.server.agents.WebToolReviews.Decision;
 import io.aeyer.plowshare.server.agents.WebToolReviews.ExceptionEvidence;
 import io.aeyer.plowshare.server.agents.WebToolReviews.Gate;
+import io.aeyer.plowshare.server.agents.WebToolReviews.GateDecision;
 import io.aeyer.plowshare.server.agents.WebToolReviews.Intent;
 import io.aeyer.plowshare.server.agents.WebToolReviews.Passage;
 import io.aeyer.plowshare.server.agents.WebToolReviews.Policy;
@@ -18,6 +19,7 @@ import io.aeyer.plowshare.server.approvals.ReviewWork;
 import io.aeyer.plowshare.server.approvals.RunApproval;
 import io.aeyer.plowshare.server.approvals.WebApproval;
 import io.aeyer.plowshare.server.faults.CallerFault;
+import io.aeyer.plowshare.server.fetch.FetchDomainPolicy;
 import io.aeyer.plowshare.server.hooks.Deadline;
 import io.aeyer.plowshare.server.hooks.HookContext;
 import io.aeyer.plowshare.server.hooks.ToolPre;
@@ -63,6 +65,7 @@ final class WebToolSecurity {
   private final TextFiltering filtering;
   private final Duration deadline;
   private final Duration approvalLifetime;
+  private final FetchDomainPolicy domains;
 
   record Consent(String id, WebApproval approval, Instant oldest) {}
 
@@ -70,8 +73,10 @@ final class WebToolSecurity {
       WebToolReviews reviews,
       TextFiltering filtering,
       @Value("${plowshare.security.web-review-budget:PT90S}") Duration deadline,
-      @Value("${plowshare.security.web-approval-lifetime:PT15M}") Duration approvalLifetime) {
+      @Value("${plowshare.security.web-approval-lifetime:PT15M}") Duration approvalLifetime,
+      FetchDomainPolicy domains) {
     this.reviews = Objects.requireNonNull(reviews);
+    this.domains = Objects.requireNonNull(domains);
     this.filtering = Objects.requireNonNull(filtering);
     this.deadline = Objects.requireNonNull(deadline);
     this.approvalLifetime = Objects.requireNonNull(approvalLifetime);
@@ -105,6 +110,7 @@ final class WebToolSecurity {
     private final Predicate<Consent> consume;
     private final Map<String, Challenge> pending = new HashMap<>();
     private boolean heightened;
+    private final WebResearchHistory history = new WebResearchHistory();
 
     private Session(
         Context context,
@@ -137,7 +143,7 @@ final class WebToolSecurity {
       String auditId = UUID.randomUUID().toString();
       String requestDigest = WebEvidenceRelease.digest(json(request.operation()));
       Policy policy;
-      Gate gate;
+      GateDecision reviewed;
       try {
         requireActive(work);
         if (context.conversation() == null || context.task() == null || context.task().isBlank()) {
@@ -153,7 +159,35 @@ final class WebToolSecurity {
               null);
           return Plan.refusal("Web request denied. The run has no authenticated web task.");
         }
-        policy = reviews.policy(context, intent.operation().verb(), work);
+        policy = currentPolicy(intent.operation().verb(), work);
+        if (request.operation() instanceof WebToolRequest.Fetch fetch) {
+          var denial = domains.denial(fetch.url());
+          if (denial.isPresent()) {
+            noteGate(
+                tool,
+                auditId,
+                requestDigest,
+                policy,
+                Gate.DENY,
+                "domain_policy",
+                denial.get(),
+                intent);
+            return Plan.refusal("Web request denied by destination policy.");
+          }
+        }
+        if (history.present()) {
+          Policy searchPolicy =
+              intent.operation().verb() == Verb.SEARCH ? policy : currentPolicy(Verb.SEARCH, work);
+          var evidence = safeEvidence(history.select(searchPolicy.revision(), request.operation()));
+          intent =
+              new Intent(
+                  request.operation(),
+                  request.justification(),
+                  heightened,
+                  null,
+                  evidence,
+                  request.operation() instanceof WebToolRequest.Fetch && !evidence.isEmpty());
+        }
         if (request.challenge() != null) {
           Challenge challenge = pending.remove(request.challenge());
           if (challenge != null) auditId = challenge.auditId();
@@ -174,23 +208,23 @@ final class WebToolSecurity {
             return Plan.refusal("Web request denied. Its justification challenge is not current.");
           }
         }
-        gate = Objects.requireNonNull(reviews.gate(context, policy, intent, work));
+        reviewed = Objects.requireNonNull(reviews.gate(context, policy, intent, work));
         requireActive(work);
       } catch (RuntimeException failed) {
         note(tool, auditId, requestDigest, null, "DENY", "gate_unavailable", null, List.of(), null);
         return Plan.refusal("Web request denied. SECURITY could not verify the request.");
       }
+      Gate gate = reviewed.decision();
       boolean askWhy = gate == Gate.ASK_WHY && request.challenge() == null && pending.size() < 32;
-      note(
+      noteGate(
           tool,
           auditId,
           requestDigest,
-          policy.revision(),
-          gate == Gate.ASK_WHY && !askWhy ? Gate.DENY.name() : gate.name(),
+          policy,
+          gate == Gate.ASK_WHY && !askWhy ? Gate.DENY : gate,
           gate == Gate.ASK_WHY && !askWhy ? "justification_unresolved" : "intent_review",
-          null,
-          List.of(),
-          null);
+          reviewed.reason(),
+          intent);
       if (askWhy) {
         String id = UUID.randomUUID().toString();
         pending.put(
@@ -270,6 +304,11 @@ final class WebToolSecurity {
         return Held.refusal(tool.refuse("Web request was refused by the provider service."));
       }
       String raw = returned.text();
+      if (intent.operation() instanceof WebToolRequest.Search search
+          && !returned.hits().isEmpty()) {
+        tool.candidate = WebResearchHistory.summarize(auditId, search.query(), returned.hits());
+        tool.candidateDigest = WebEvidenceRelease.digest(raw);
+      }
       try {
         requireActive(work);
         if (!returned.hasEvidence())
@@ -322,28 +361,36 @@ final class WebToolSecurity {
       var policy = plan.policy();
       var original = plan.intent();
       String digest = null;
-      Gate decision;
+      GateDecision decision;
+      String rule = "redirect_destination";
       try {
         var next = WebToolRequest.validatedFetch(destination, 0);
         filtering.inspect(next.url(), false, false);
         digest = WebEvidenceRelease.digest(json(next));
-        var redirected = new Intent(next, null, heightened, original.operation().destination());
+        var redirected =
+            new Intent(
+                next, null, heightened, original.operation().destination(), List.of(), false);
         requirePolicy(policy, redirected, work);
-        decision = reviews.gate(context, policy, redirected, work);
-        requirePolicy(policy, redirected, work);
+        var denial = domains.denial(next.url());
+        if (denial.isPresent()) {
+          rule = "domain_policy";
+          decision = new GateDecision(Gate.DENY, denial.get());
+        } else {
+          decision = reviews.gate(context, policy, redirected, work);
+          requirePolicy(policy, redirected, work);
+        }
       } catch (RuntimeException refused) {
-        decision = Gate.DENY;
+        decision = new GateDecision(Gate.DENY, "Redirect destination could not be verified.");
       }
-      boolean approved = decision == Gate.ALLOW;
-      note(
+      boolean approved = decision != null && decision.decision() == Gate.ALLOW;
+      noteGate(
           tool,
           plan.auditId(),
           digest,
-          policy.revision(),
-          approved ? "ALLOW" : "DENY",
-          "redirect_destination",
-          null,
-          List.of(),
+          policy,
+          approved ? Gate.ALLOW : Gate.DENY,
+          rule,
+          decision == null ? "No redirect decision." : decision.reason(),
           null);
       return approved;
     }
@@ -479,17 +526,90 @@ final class WebToolSecurity {
       found.add(new Passage(found.size(), start, end, text));
     }
 
+    /** An independently refreshed local disclosure rule can narrow a prior release. */
+    private List<WebResearchHistory.SearchRelease> safeEvidence(
+        List<WebResearchHistory.SearchRelease> selected) {
+      var safe = new ArrayList<WebResearchHistory.SearchRelease>();
+      for (var search : selected) {
+        if (!reviewable(search.query())) continue;
+        var hits =
+            search.hits().stream()
+                .filter(
+                    hit ->
+                        reviewable(hit.title())
+                            && reviewable(hit.url())
+                            && reviewable(hit.snippet()))
+                .toList();
+        if (!hits.isEmpty())
+          safe.add(new WebResearchHistory.SearchRelease(search.auditId(), search.query(), hits));
+      }
+      return List.copyOf(safe);
+    }
+
+    private boolean reviewable(String evidence) {
+      try {
+        return evidence.equals(filtering.inspect(evidence, true, false));
+      } catch (LlmException withheld) {
+        return false;
+      }
+    }
+
+    private Policy currentPolicy(Verb verb, ReviewWork work) {
+      var base = reviews.policy(context, verb, work);
+      return verb == Verb.FETCH
+          ? new Policy(base.deployment(), base.workspace(), domains.scope(base.revision()))
+          : base;
+    }
+
     private void requirePolicy(Policy expected, Intent intent, ReviewWork work) {
       requireActive(work);
-      if (!expected
-          .revision()
-          .equals(reviews.policy(context, intent.operation().verb(), work).revision()))
+      if (!expected.revision().equals(currentPolicy(intent.operation().verb(), work).revision()))
         throw new IllegalStateException("Web security policy changed");
     }
 
     private void requireActive(ReviewWork work) {
       if (work.stopped()) throw new IllegalStateException("Web tool work ended");
       context.requireCurrent().run();
+    }
+
+    private void noteGate(
+        Bound tool,
+        String id,
+        String digest,
+        Policy policy,
+        Gate decision,
+        String reason,
+        String rationale,
+        Intent intent) {
+      // Audit the classification and the server-issued release IDs; neither raw passages nor
+      // unchecked reviewer prose belongs in a diagnostic.
+      String safe;
+      try {
+        safe = filtering.inspect(rationale, true, true);
+      } catch (RuntimeException refused) {
+        safe = "Review reason withheld by disclosure policy.";
+      }
+      List<String> prior =
+          intent == null
+              ? List.of()
+              : intent.history().stream().map(WebResearchHistory.SearchRelease::auditId).toList();
+      emit(
+          new Audit(
+              id,
+              tool.call,
+              tool.schema().name(),
+              context.agent(),
+              context.model(),
+              digest,
+              policy.revision(),
+              decision.name(),
+              reason,
+              null,
+              List.of(),
+              null,
+              null,
+              safe,
+              prior));
     }
 
     private void note(
@@ -526,24 +646,27 @@ final class WebToolSecurity {
         String original,
         List<Span> redactions,
         String released) {
-      audit.accept(
-          LoggedEntry.diagnostic(
-              AUDIT_PREFIX
-                  + json(
-                      new Audit(
-                          id,
-                          call,
-                          tool,
-                          context.agent(),
-                          context.model(),
-                          request,
-                          policy,
-                          verdict,
-                          reason,
-                          original,
-                          redactions,
-                          released,
-                          original == null ? null : "not_retained"))));
+      emit(
+          new Audit(
+              id,
+              call,
+              tool,
+              context.agent(),
+              context.model(),
+              request,
+              policy,
+              verdict,
+              reason,
+              original,
+              redactions,
+              released,
+              original == null ? null : "not_retained",
+              null,
+              List.of()));
+    }
+
+    private void emit(Audit entry) {
+      audit.accept(LoggedEntry.diagnostic(AUDIT_PREFIX + json(entry)));
     }
   }
 
@@ -558,6 +681,9 @@ final class WebToolSecurity {
     private RunApproval waiting;
     private String approvalId;
     private boolean notifyAfterCommit;
+    private WebResearchHistory.SearchRelease candidate;
+    private String candidateDigest;
+    private boolean recordCandidate;
 
     private Bound(AgentTool tool, Session session) {
       this.tool = tool;
@@ -583,6 +709,9 @@ final class WebToolSecurity {
       waiting = null;
       approvalId = null;
       notifyAfterCommit = false;
+      candidate = null;
+      candidateDigest = null;
+      recordCandidate = false;
       call = id;
     }
 
@@ -673,6 +802,13 @@ final class WebToolSecurity {
               checked.arguments(), "The approved web request changed.", checked.records(), false);
         var request = WebToolRequest.parse(schema().name(), checked.arguments());
         filtering.inspect(request.operation().destination(), false, false);
+        if (request.operation() instanceof WebToolRequest.Fetch fetch
+            && domains.denial(fetch.url()).isPresent())
+          return new ToolPre(
+              checked.arguments(),
+              "Web request denied by destination policy.",
+              checked.records(),
+              false);
         if (frozen.remainingNanos() <= 0 || frozen.remainingNanos() > deadline.toNanos())
           return new ToolPre(
               checked.arguments(),
@@ -683,7 +819,7 @@ final class WebToolSecurity {
             new ReviewWork(
                 Deadline.after(Duration.ofNanos(frozen.remainingNanos())), session.cancelled);
         session.requireActive(work);
-        var policy = reviews.policy(session.context, request.operation().verb(), work);
+        var policy = session.currentPolicy(request.operation().verb(), work);
         var prepared =
             new Plan(
                 Gate.ALLOW,
@@ -753,8 +889,10 @@ final class WebToolSecurity {
                 Deadline.after(remaining.compareTo(deadline) > 0 ? deadline : remaining),
                 session.cancelled);
         session.requireActive(work);
-        var policy = reviews.policy(session.context, request.operation().verb(), work);
-        if (!policy.revision().equals(receipt.policy())) return withholdScriptResult();
+        var policy = session.currentPolicy(request.operation().verb(), work);
+        if (!policy.revision().equals(receipt.policy())
+            || (request.operation() instanceof WebToolRequest.Fetch fetch
+                && domains.denial(fetch.url()).isPresent())) return withholdScriptResult();
         String inspected =
             receipt.rule() == null
                 ? filtering.inspect(result, true, true)
@@ -826,12 +964,23 @@ final class WebToolSecurity {
             null,
             List.of(),
             WebEvidenceRelease.digest(delivered));
+      // Match the actual final release, not a hook replacement, a raw search response, or an
+      // exception release whose special disclosure rule does not cover a later review.
+      recordCandidate =
+          !withheld
+              && candidate != null
+              && held.rule() == null
+              && WebEvidenceRelease.digest(delivered).equals(candidateDigest);
       notifyAfterCommit = !withheld && held.notifyOwner();
       return delivered;
     }
 
     /** The caller acknowledges the recorded result, never just the provisional monitor verdict. */
     void resultRecorded() {
+      if (recordCandidate) {
+        recordCandidate = false;
+        session.history.recorded(held.policy().revision(), candidate);
+      }
       if (!notifyAfterCommit) return;
       notifyAfterCommit = false;
       session.heightened = true;
@@ -869,7 +1018,7 @@ final class WebToolSecurity {
       var work = new ReviewWork(Deadline.after(deadline), session.cancelled);
       try {
         session.requireActive(work);
-        return reviews.policy(session.context, verb, work).revision();
+        return session.currentPolicy(verb, work).revision();
       } catch (RuntimeException unavailable) {
         return "";
       }
@@ -1029,7 +1178,9 @@ final class WebToolSecurity {
       String originalDigest,
       List<Span> redactions,
       String releasedDigest,
-      String withheldEvidence) {}
+      String withheldEvidence,
+      String rationale,
+      List<String> sourceReviews) {}
 
   private record Held(
       String text,

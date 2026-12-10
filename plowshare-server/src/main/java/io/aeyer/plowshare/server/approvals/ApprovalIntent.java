@@ -28,7 +28,53 @@ public record ApprovalIntent(
     String inputPreview,
     boolean ownerPersonalRead,
     boolean securityFileMutation,
-    String scheduledTask) {
+    String scheduledTask,
+    List<PriorAction> priorActions) {
+  /** A linked successful provider action; no user or reviewer authorization is implied. */
+  public record PriorAction(String call, ApprovalPolicy.Kind kind) {
+    public PriorAction {
+      ApprovalPolicy.text(call, "Prior call", 512);
+      Objects.requireNonNull(kind);
+    }
+  }
+
+  public ApprovalIntent(
+      String owner,
+      String conversation,
+      String call,
+      String project,
+      String provider,
+      ApprovalPolicy.Kind kind,
+      List<String> argv,
+      List<String> paths,
+      String cwd,
+      String inputDigest,
+      String userIntent,
+      String justification,
+      String inputPreview,
+      boolean ownerPersonalRead,
+      boolean securityFileMutation,
+      String scheduledTask) {
+    this(
+        owner,
+        conversation,
+        call,
+        project,
+        provider,
+        kind,
+        argv,
+        paths,
+        cwd,
+        inputDigest,
+        userIntent,
+        justification,
+        inputPreview,
+        ownerPersonalRead,
+        securityFileMutation,
+        scheduledTask,
+        List.of());
+  }
+
   public ApprovalIntent(
       String owner,
       String conversation,
@@ -95,6 +141,9 @@ public record ApprovalIntent(
   }
 
   public ApprovalIntent {
+    priorActions = List.copyOf(priorActions);
+    if (priorActions.size() > 8)
+      throw new IllegalArgumentException("Too many prior review actions");
     ApprovalPolicy.text(owner, "Approval owner", 512);
     ApprovalPolicy.text(conversation, "Approval conversation", 512);
     ApprovalPolicy.text(call, "Approval call", 512);

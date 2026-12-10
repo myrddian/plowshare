@@ -168,21 +168,30 @@ public final class ProviderRouter {
   }
 
   /** Target selected for a read, with Personal evidence only for its exact workspace root. */
-  public record ReadTarget(Target target, Optional<PersonalWorkspace> personalWorkspace) {}
+  public record ReadTarget(
+      Target target, Optional<PersonalWorkspace> personalWorkspace, boolean canonical) {}
 
   /** A mutation, its protected-path classification and any exact Personal workspace evidence. */
   public record MutationTarget(
-      Target target, boolean securityFile, Optional<PersonalWorkspace> personalWorkspace) {}
+      Target target,
+      boolean securityFile,
+      Optional<PersonalWorkspace> personalWorkspace,
+      boolean canonical) {}
 
   /**
    * Resolve once so the roots used to classify the read belong to the provider that will read it.
    */
   public ReadTarget readTarget(Home home, Path path) {
     Target target = targetForRead(home, path);
-    return new ReadTarget(
-        target,
-        exactPersonalWorkspace(target, path)
-            .filter(workspace -> path.equals(target.provider().reviewPath(path))));
+    var personal = exactPersonalWorkspace(target, path);
+    // A local route already captured its canonical scope path. Mirrors translate their
+    // logical root to the server tree; only the mirror can resolve symlinks in that tree.
+    boolean verified =
+        target.provider() instanceof LocalProvider
+            ? path.equals(target.scopePath())
+            : (target.provider().verifiesCanonicalPaths() || personal.isPresent())
+                && path.equals(target.provider().reviewPath(path));
+    return new ReadTarget(target, personal.filter(workspace -> verified), verified);
   }
 
   public Target targetForRead(Home home, Path path) {
@@ -200,7 +209,8 @@ public final class ProviderRouter {
     return new MutationTarget(
         target,
         protectedPath,
-        exactPersonalWorkspace(target, path).filter(workspace -> path.equals(reviewed)));
+        exactPersonalWorkspace(target, path).filter(workspace -> path.equals(reviewed)),
+        path.equals(reviewed));
   }
 
   private static Optional<PersonalWorkspace> exactPersonalWorkspace(Target target, Path path) {
@@ -242,7 +252,12 @@ public final class ProviderRouter {
    *     in which case nothing can be concluded
    */
   public FileProvider providerFor(Home home, Path path) {
-    return resolve(home, path, UnaryOperator.identity(), false).provider();
+    return commandTarget(home, path).provider();
+  }
+
+  /** Command routing keeps the absolute host cwd and its canonical scope check together. */
+  public Target commandTarget(Home home, Path path) {
+    return resolve(home, path, UnaryOperator.identity(), false);
   }
 
   /** Resolves file references, including the logical root of the run's admitted Personal space. */

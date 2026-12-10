@@ -144,18 +144,55 @@ class UnionGateTest {
   }
 
   @Test
+  void personal_writes_wait_for_physical_receive_even_after_claim_expiry() {
+    gate.begin("ledger", "s1");
+    assertTrue(gate.admitPush("ledger"));
+    assertFalse(gate.admitPush("ledger"), "two ref updates must not race their checkouts");
+    assertThrows(
+        IllegalStateException.class, () -> gate.ready("ledger", "s1", hub.main().orElseThrow()));
+    now.set(now.get().plus(Duration.ofMinutes(5)));
+    String before = hub.main().orElseThrow();
+    AtomicBoolean ran = new AtomicBoolean();
+    assertThrows(
+        WorkspaceRefusedException.class,
+        () ->
+            gate.writePersonal(
+                "ledger", List.of(hub.tree().resolve("a.txt")), () -> ran.getAndSet(true)));
+    assertFalse(ran.get());
+    assertEquals(before, hub.main().orElseThrow());
+    gate.pushEnded("ledger");
+    assertEquals(
+        "saved",
+        gate.writePersonal(
+            "ledger",
+            List.of(hub.tree().resolve("a.txt")),
+            () -> {
+              write("a.txt", "server change");
+              return "saved";
+            }));
+    assertEquals(1, advanced.size());
+    assertEquals(before, advanced.get(0).oldCommit());
+    assertEquals(hub.main().orElseThrow(), advanced.get(0).newCommit());
+  }
+
+  @Test
   void begin_waits_for_an_admitted_push_to_end() throws Exception {
-    AtomicReference<Thread> contender = new AtomicReference<>();
     CountDownLatch entered = new CountDownLatch(1);
-    gate = observingContender(contender, entered);
+    gate =
+        new UnionGate(hubs, advanced::add, now::get, Duration.ofSeconds(5), Duration.ofMinutes(2));
     gate.begin("ledger", "s1");
     assertTrue(gate.admitPush("ledger"));
     gate.sessionClosed("s1");
     CompletableFuture<Void> beginning =
         CompletableFuture.runAsync(
             () -> {
-              contender.set(Thread.currentThread());
-              gate.begin("ledger", "s2");
+              gate.locked(
+                  "ledger",
+                  () -> {
+                    entered.countDown();
+                    gate.begin("ledger", "s2");
+                    return null;
+                  });
             });
     assertTrue(entered.await(2, TimeUnit.SECONDS), "the new owner did not enter the gate");
     gate.locked(

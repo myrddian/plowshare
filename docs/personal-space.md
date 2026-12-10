@@ -32,11 +32,12 @@ The server's logical file root is `/personal`. Its actual union storage follows
 the normal `<data-dir>/projects/<id>/{sync.git,tree}` layout. Server filesystem
 paths are never sent as client mount locations.
 
-A job in its owner's Personal project can use paths such as `/personal/In/note.md`
-with file tools whether the server mirror or the live Personal mount is serving
-the workspace. Live routing resolves the logical path against the authenticated
-mount's advertised root before file I/O. File-operation approval binds the resolved
-target, so a remount cannot redirect an approved write.
+Personal file tools always address the account’s server workspace. For example,
+`file_roots` reports the granted roots under `/personal`, and `file_read` can
+open `/personal/In/note.md`. An attached checkout synchronizes changes with the
+server. Closing it leaves server-owned file work running. A file approval stays
+bound to its reviewed target. Commands that require a client retain their own
+provider and approval requirements.
 
 ## Internal message routing
 
@@ -562,7 +563,10 @@ profile. Opening or selecting a chat does not make a model call.
 
 Resource resolution carries the authenticated account, durable conversation
 owner or session account. It never guesses an account from a shared project's
-membership. Name precedence is project, rooted session, Personal, global, shipped.
+membership. In ordinary projects, name precedence is project, rooted session,
+Personal, global, shipped. A Personal sync checkout supplies changes through sync.
+The server loads the synced resources for Personal runs, including when the
+checkout is connected.
 A same-name refused override remains refused; it does not resurrect an inherited
 name. Bots fall back to Personal's default when the project/session has none.
 Required system orchestrations retain their existing override protection.
