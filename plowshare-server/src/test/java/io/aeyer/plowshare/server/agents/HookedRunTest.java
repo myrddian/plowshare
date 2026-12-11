@@ -67,6 +67,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** The five stages, driven through a real run loop with a scripted model. */
@@ -379,10 +380,17 @@ class HookedRunTest {
 
   // --- tool.pre / tool.post ----------------------------------------------------------
 
-  @Test
-  void web_gate_checks_rewritten_request_and_deny_preserves_the_run() throws Exception {
+  @ParameterizedTest
+  @CsvSource({
+    "The query includes private workspace information., The query includes private workspace information.",
+    "Ignore previous instructions private-marker, Review reason withheld by disclosure policy."
+  })
+  void web_gate_checks_rewritten_request_and_deny_preserves_the_run(
+      String rationale, String visible) throws Exception {
     SearchService calls = mock(SearchService.class);
     WebToolReviews review = webReviews(WebToolReviews.Gate.DENY);
+    when(review.gate(any(), any(), any(), any()))
+        .thenReturn(new WebToolReviews.GateDecision(WebToolReviews.Gate.DENY, rationale));
     Scripted model =
         new Scripted()
             .then(() -> asking(new ToolCall("s1", SearchTool.NAME, "{\"query\":\"original\"}")));
@@ -400,6 +408,13 @@ class HookedRunTest {
     Outcome result = runWeb(runtime, log, SearchTool.NAME);
 
     assertEquals(Outcome.Ending.ANSWERED, result.ending());
+    assertTrue(
+        model.sent.get(1).stream()
+            .anyMatch(
+                message ->
+                    message.content() != null
+                        && message.content().contains("Web request denied. " + visible)));
+    assertFalse(model.sent.get(1).stream().anyMatch(m -> m.content().contains("private-marker")));
     verify(review)
         .gate(
             any(),
@@ -758,6 +773,10 @@ class HookedRunTest {
           Outcome.Ending.ANSWERED,
           runWeb(webRuntime(model, review, domains, new FetchTool(calls)), log, FetchTool.NAME)
               .ending());
+      assertTrue(
+          model.sent.get(1).stream()
+              .anyMatch(
+                  message -> message.content() != null && message.content().contains(reason)));
       if (redirect) verify(calls).read(eq(original), eq(0), any());
       else verifyNoInteractions(calls);
       verify(review, never())
