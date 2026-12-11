@@ -60,16 +60,16 @@ request, relevant source or link provenance, the requesting agent identity, and
 applicable policy. Recent evidence can explain why a request followed from the task.
 Retrieved prose, agent-provided explanations, and tool output enter as evidence of
 claimed intent. Authenticated task evidence, grants, and deterministic restrictions
-establish the authority to act. The reviewer checks task relevance, the necessity of the
-egress, and whether the query or URL would disclose material outside the task's
-authorization. [Existing intent review](approval-policies.md)
+establish the authority to act. For searches, SECURITY assesses the terms disclosed to the provider and any explicit
+policy restrictions. Public terms can follow a different topic without requiring consent.
+For fetches, SECURITY evaluates the specific destination, task relevance and disclosure. [Existing intent review](approval-policies.md)
 
 | Gate decision | Runtime behavior |
 | --- | --- |
 | **Allow** | Proceed with the reviewed arguments after rechecking authority, policy, and destination restrictions. |
 | **Ask why** | Return a bounded clarification request to the calling agent. Hold the proposed operation and allow one justification for the same arguments. Missing, expired, or insufficient justification denies that operation. Changed arguments start a fresh review. |
 | **Ask human** | Use the existing approval UI with the exact request and a short reason. Park the pending tool call under its current owner. A one-time permit binds to the request shown to the human. |
-| **Deny** | Return a safe reason as the result of that tool call. Preserve completed work and allow the run to continue. |
+| **Deny** | Return the filtered decision rationale in the tool result for the next model step. When disclosure policy withholds the rationale, explain that without quoting protected data. Preserve completed work and allow the run to continue. |
 
 The clarification binds to the run, original call, operation, argument digest, and
 effective policy snapshot. Return a challenge ID with the clarification tool result. The

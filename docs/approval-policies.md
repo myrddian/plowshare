@@ -238,7 +238,9 @@ through its own approval policy.
 ## Coverage boundaries
 
 The runtime invokes a tool-free SECURITY reviewer at specific tool boundaries.
-For `web_search` and `web_fetch`, it reviews the proposed outbound request.
+For `web_search`, it checks the outbound query for disclosure and applicable policy
+restrictions. Ordinary public queries proceed without human approval. For `web_fetch`,
+it reviews the requested destination and independently checks redirects.
 The web result also passes through a filter. A flagged result can invoke a second
 model review before the caller sees it. The operation approval pipeline covers
 `file_read`, `file_edit`, `file_delete`, `file_move` and `run` under the

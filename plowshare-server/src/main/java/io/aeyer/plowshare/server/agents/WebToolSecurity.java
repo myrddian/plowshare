@@ -135,8 +135,11 @@ final class WebToolSecurity {
         request = WebToolRequest.parse(tool.schema().name(), arguments);
         // An external query or URL cannot include text that local disclosure rules would mask.
         filtering.inspect(request.operation().destination(), false, false);
-      } catch (BadArguments | LlmException invalid) {
-        return Plan.refusal("Web request refused by argument or disclosure policy.");
+      } catch (BadArguments invalid) {
+        return Plan.refusal("Web request refused because its arguments are invalid.");
+      } catch (LlmException disclosure) {
+        return Plan.refusal(
+            "Web request denied. The outgoing query or URL contains data the disclosure policy blocks. Remove the protected data before retrying.");
       }
       var work = new ReviewWork(Deadline.after(deadline), cancelled);
       var intent = new Intent(request.operation(), request.justification(), heightened);
@@ -163,16 +166,17 @@ final class WebToolSecurity {
         if (request.operation() instanceof WebToolRequest.Fetch fetch) {
           var denial = domains.denial(fetch.url());
           if (denial.isPresent()) {
-            noteGate(
-                tool,
-                auditId,
-                requestDigest,
-                policy,
-                Gate.DENY,
-                "domain_policy",
-                denial.get(),
-                intent);
-            return Plan.refusal("Web request denied by destination policy.");
+            String reason =
+                noteGate(
+                    tool,
+                    auditId,
+                    requestDigest,
+                    policy,
+                    Gate.DENY,
+                    "domain_policy",
+                    denial.get(),
+                    intent);
+            return Plan.refusal("Web request denied by destination policy. " + reason);
           }
         }
         if (history.present()) {
@@ -216,15 +220,16 @@ final class WebToolSecurity {
       }
       Gate gate = reviewed.decision();
       boolean askWhy = gate == Gate.ASK_WHY && request.challenge() == null && pending.size() < 32;
-      noteGate(
-          tool,
-          auditId,
-          requestDigest,
-          policy,
-          gate == Gate.ASK_WHY && !askWhy ? Gate.DENY : gate,
-          gate == Gate.ASK_WHY && !askWhy ? "justification_unresolved" : "intent_review",
-          reviewed.reason(),
-          intent);
+      String reason =
+          noteGate(
+              tool,
+              auditId,
+              requestDigest,
+              policy,
+              gate == Gate.ASK_WHY && !askWhy ? Gate.DENY : gate,
+              gate == Gate.ASK_WHY && !askWhy ? "justification_unresolved" : "intent_review",
+              reviewed.reason(),
+              intent);
       if (askWhy) {
         String id = UUID.randomUUID().toString();
         pending.put(
@@ -239,14 +244,15 @@ final class WebToolSecurity {
                 requestDigest));
         return Plan.refusal(
             "SECURITY asks why this web request serves the task. "
+                + reason
+                + " "
                 + "Call the same tool with the same operation arguments, challenge "
                 + id
                 + ", and a justification.");
       }
       if (gate == Gate.DENY || gate == Gate.ASK_WHY)
-        return Plan.refusal(
-            "Web request denied. SECURITY found insufficient authorization or justification.");
-      return new Plan(gate, arguments, intent, policy, work, auditId, requestDigest, null);
+        return Plan.refusal("Web request denied. " + reason);
+      return new Plan(gate, arguments, intent, policy, work, auditId, requestDigest, reason, null);
     }
 
     void closeChallenges() {
@@ -301,8 +307,13 @@ final class WebToolSecurity {
       try {
         returned = new WebReadWorker(tool, intent.operation()).execute(providerWork);
       } catch (CallerFault invalid) {
-        return Held.refusal(tool.refuse("Web request was refused by the provider service."));
+        return Held.refusal(
+            tool.refuse(
+                tool.redirectRefusal == null
+                    ? "Web request was refused by the provider service."
+                    : tool.redirectRefusal));
       }
+      if (tool.redirectRefusal != null) return Held.refusal(tool.refuse(tool.redirectRefusal));
       String raw = returned.text();
       if (intent.operation() instanceof WebToolRequest.Search search
           && !returned.hits().isEmpty()) {
@@ -383,15 +394,17 @@ final class WebToolSecurity {
         decision = new GateDecision(Gate.DENY, "Redirect destination could not be verified.");
       }
       boolean approved = decision != null && decision.decision() == Gate.ALLOW;
-      noteGate(
-          tool,
-          plan.auditId(),
-          digest,
-          policy,
-          approved ? Gate.ALLOW : Gate.DENY,
-          rule,
-          decision == null ? "No redirect decision." : decision.reason(),
-          null);
+      String reason =
+          noteGate(
+              tool,
+              plan.auditId(),
+              digest,
+              policy,
+              approved ? Gate.ALLOW : Gate.DENY,
+              rule,
+              decision == null ? "No redirect decision." : decision.reason(),
+              null);
+      if (!approved) tool.redirectRefusal = "Web redirect denied. " + reason;
       return approved;
     }
 
@@ -572,7 +585,8 @@ final class WebToolSecurity {
       context.requireCurrent().run();
     }
 
-    private void noteGate(
+    /** Returns the filtered reason shared by the audit and the calling model. */
+    private String noteGate(
         Bound tool,
         String id,
         String digest,
@@ -583,12 +597,7 @@ final class WebToolSecurity {
         Intent intent) {
       // Audit the classification and the server-issued release IDs; neither raw passages nor
       // unchecked reviewer prose belongs in a diagnostic.
-      String safe;
-      try {
-        safe = filtering.inspect(rationale, true, true);
-      } catch (RuntimeException refused) {
-        safe = "Review reason withheld by disclosure policy.";
-      }
+      String safe = safeReason(rationale);
       List<String> prior =
           intent == null
               ? List.of()
@@ -610,6 +619,7 @@ final class WebToolSecurity {
               null,
               safe,
               prior));
+      return safe;
     }
 
     private void note(
@@ -683,6 +693,7 @@ final class WebToolSecurity {
     private boolean notifyAfterCommit;
     private WebResearchHistory.SearchRelease candidate;
     private String candidateDigest;
+    private volatile String redirectRefusal;
     private boolean recordCandidate;
 
     private Bound(AgentTool tool, Session session) {
@@ -711,6 +722,7 @@ final class WebToolSecurity {
       notifyAfterCommit = false;
       candidate = null;
       candidateDigest = null;
+      redirectRefusal = null;
       recordCandidate = false;
       call = id;
     }
@@ -724,7 +736,9 @@ final class WebToolSecurity {
           || !plan.arguments().equals(arguments)) {
         String reason =
             plan.refusal() == null
-                ? "SECURITY requires explicit authorization for this exact web request."
+                ? (plan.gate() == Gate.ASK_HUMAN
+                    ? "Human consent required. " + plan.reviewReason()
+                    : "SECURITY requires explicit authorization for this exact web request.")
                 : plan.refusal();
         held = Held.refusal(refuse(reason));
       } else {
@@ -750,8 +764,8 @@ final class WebToolSecurity {
       return new ToolPre(
           hook.arguments(),
           waiting == null
-              ? "SECURITY requires explicit authorization for this web request."
-              : "Awaiting human web authorization [" + waiting.id() + "]",
+              ? "Human consent required. " + plan.reviewReason()
+              : "Awaiting human web authorization [" + waiting.id() + "]. " + plan.reviewReason(),
           hook.records(),
           false);
     }
@@ -802,13 +816,15 @@ final class WebToolSecurity {
               checked.arguments(), "The approved web request changed.", checked.records(), false);
         var request = WebToolRequest.parse(schema().name(), checked.arguments());
         filtering.inspect(request.operation().destination(), false, false);
-        if (request.operation() instanceof WebToolRequest.Fetch fetch
-            && domains.denial(fetch.url()).isPresent())
-          return new ToolPre(
-              checked.arguments(),
-              "Web request denied by destination policy.",
-              checked.records(),
-              false);
+        if (request.operation() instanceof WebToolRequest.Fetch fetch) {
+          var denial = domains.denial(fetch.url());
+          if (denial.isPresent())
+            return new ToolPre(
+                checked.arguments(),
+                "Web request denied by destination policy. " + safeReason(denial.get()),
+                checked.records(),
+                false);
+        }
         if (frozen.remainingNanos() <= 0 || frozen.remainingNanos() > deadline.toNanos())
           return new ToolPre(
               checked.arguments(),
@@ -829,6 +845,7 @@ final class WebToolSecurity {
                 work,
                 frozen.auditId(),
                 WebEvidenceRelease.digest(json(request.operation())),
+                null,
                 null);
         if (!frozen.policy().equals(policy.revision())
             || !session.consume.test(
@@ -1121,6 +1138,14 @@ final class WebToolSecurity {
     }
   }
 
+  private String safeReason(String rationale) {
+    try {
+      return filtering.inspect(rationale, true, true);
+    } catch (RuntimeException refused) {
+      return "Review reason withheld by disclosure policy.";
+    }
+  }
+
   private record Plan(
       Gate gate,
       String arguments,
@@ -1129,9 +1154,10 @@ final class WebToolSecurity {
       ReviewWork work,
       String auditId,
       String requestDigest,
+      String reviewReason,
       String refusal) {
     private static Plan refusal(String reason) {
-      return new Plan(Gate.DENY, null, null, null, null, null, null, reason);
+      return new Plan(Gate.DENY, null, null, null, null, null, null, null, reason);
     }
 
     private WebApproval display() {
