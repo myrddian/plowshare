@@ -113,7 +113,7 @@ class SearxngController {
   SearchAnswer search(SearchAsk ask) {
     long startedAt = System.nanoTime();
     try {
-      List<Hit> hits = client.search(ask.query(), ask.max(), ask.ignoredDomains());
+      List<Hit> hits = client.search(ask);
       return SearchAnswer.success(ask.requestId(), PROVIDER_KEY, hits, elapsedMs(startedAt));
     } catch (Exception e) {
       String detail = failureDetail(e);
