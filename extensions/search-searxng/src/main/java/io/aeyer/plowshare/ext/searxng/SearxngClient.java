@@ -3,7 +3,9 @@ package io.aeyer.plowshare.ext.searxng;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.aeyer.plowshare.protocol.search.Hit;
+import io.aeyer.plowshare.protocol.search.SearchAsk;
 import java.io.IOException;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -13,6 +15,9 @@ import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
+import okio.ByteString;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
@@ -42,6 +47,8 @@ import org.springframework.stereotype.Component;
 @Component
 class SearxngClient {
 
+  private static final Logger log = LoggerFactory.getLogger(SearxngClient.class);
+  private static final int MAX_REJECTION_SAMPLES = 5;
   private static final int MAX_ERROR_BODY_BYTES = 1_024;
 
   private final OkHttpClient http;
@@ -60,7 +67,7 @@ class SearxngClient {
    *     failed to come back, exactly as {@link okhttp3.Call#execute()} already throws {@link
    *     IOException} for the transport half of that list.
    */
-  List<Hit> search(String query, int max, List<String> ignoredDomains) throws IOException {
+  List<Hit> search(SearchAsk ask) throws IOException {
     HttpUrl base = HttpUrl.parse(properties.baseUrl());
     if (base == null) {
       throw new IOException("not a valid base URL: " + properties.baseUrl());
@@ -68,7 +75,7 @@ class SearxngClient {
     HttpUrl url =
         base.newBuilder()
             .addPathSegment("search")
-            .addQueryParameter("q", withExclusions(query, ignoredDomains))
+            .addQueryParameter("q", withExclusions(ask.query(), ask.ignoredDomains()))
             .addQueryParameter("format", "json")
             .build();
     Request request = new Request.Builder().url(url).get().build();
@@ -79,7 +86,7 @@ class SearxngClient {
         throw new IOException(failure(response, "SearXNG"));
       }
       JsonNode root = json.readTree(response.body().string());
-      return toHits(root, Math.min(max, properties.maxResults()));
+      return toHits(root, Math.min(ask.max(), properties.maxResults()), ask.requestId());
     }
   }
 
@@ -110,8 +117,9 @@ class SearxngClient {
     return outbound.toString();
   }
 
-  private static List<Hit> toHits(JsonNode root, int max) throws IOException {
+  private static List<Hit> toHits(JsonNode root, int max, String requestId) throws IOException {
     int rejected = 0;
+    List<String> samples = new ArrayList<>();
     List<Hit> hits = new ArrayList<>();
     for (JsonNode result : root.path("results")) {
       if (hits.size() >= max) {
@@ -127,11 +135,57 @@ class SearxngClient {
                 result.path("content").asText("")));
       } catch (IllegalArgumentException invalidHit) {
         rejected++;
+        if (rejected <= MAX_REJECTION_SAMPLES) {
+          String raw = result.path("url").asText("");
+          String reason = invalidHit.getMessage();
+          if (invalidHit.getCause() instanceof URISyntaxException syntax) {
+            reason = syntax.getReason() + " at index " + syntax.getIndex();
+          }
+          samples.add(
+              "row="
+                  + (hits.size() + rejected)
+                  + " reason="
+                  + reason
+                  + " url="
+                  + diagnosticUrl(raw)
+                  + " urlSha256="
+                  + ByteString.encodeUtf8(raw).sha256().hex());
+        }
       }
+    }
+    if (rejected > 0) {
+      log.warn(
+          "Skipped invalid search results providerKey=searxng requestId={} skipped={} accepted={} samples={}",
+          requestId,
+          rejected,
+          hits.size(),
+          samples);
     }
     if (hits.isEmpty() && rejected > 0) {
       throw new IOException("SearXNG returned " + rejected + " invalid results and no usable hits");
     }
     return hits;
+  }
+
+  /** Preserve malformed path syntax for diagnosis. Never print credentials, query or fragment. */
+  private static String diagnosticUrl(String raw) {
+    int end = raw.length();
+    for (char delimiter : new char[] {'?', '#'}) {
+      int index = raw.indexOf(delimiter);
+      if (index >= 0) end = Math.min(end, index);
+    }
+    String base = raw.substring(0, end);
+    // Normalize only the authority. A parser that repairs the path would hide the fault.
+    int scheme = base.indexOf("://");
+    if (scheme < 0 || base.indexOf('\\') >= 0) return "[unavailable]";
+    int path = base.indexOf('/', scheme + 3);
+    String authority = path < 0 ? base : base.substring(0, path);
+    HttpUrl parsed = HttpUrl.parse(authority);
+    if (parsed == null || authority.contains("@")) return "[unavailable]";
+    String visible = base;
+    return visible
+            .substring(0, Math.min(visible.length(), 256))
+            .replaceAll("[\\p{C}\\p{Zl}\\p{Zp}]", "_")
+        + (visible.length() > 256 ? "…" : "");
   }
 }

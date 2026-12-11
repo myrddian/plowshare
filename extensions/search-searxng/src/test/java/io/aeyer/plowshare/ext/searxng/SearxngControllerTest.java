@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -24,6 +25,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
+import okio.ByteString;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
@@ -145,6 +147,47 @@ class SearxngControllerTest {
       assertEquals(
           List.of("https://news.example/first", "https://news.example/second"),
           answer.hits().stream().map(Hit::url).toList());
+    }
+  }
+
+  @Test
+  void partial_response_warns_once_with_bounded_correlated_url_evidence() throws Exception {
+    String raw = "https://news.example/bad path?token=private-query#private-fragment";
+    var rows = JSON.createArrayNode();
+    rows.addObject().put("url", raw).put("content", "private snippet");
+    rows.addObject().put("url", "https://user:private-password@news.example/");
+    for (int i = 0; i < 5; i++) rows.addObject().put("url", "https://example.org/%zz/" + i);
+    rows.addObject().put("url", "https://example.org/good");
+    var logger = (Logger) LoggerFactory.getLogger(SearxngClient.class);
+    var warnings = new ListAppender<ILoggingEvent>();
+    warnings.start();
+    try (var remote = new MockWebServer()) {
+      remote.enqueue(
+          new MockResponse().setBody(JSON.createObjectNode().set("results", rows).toString()));
+      remote.start();
+      logger.addAppender(warnings);
+      var answer =
+          controllerAt(remote.url("/").toString())
+              .search(new SearchAsk("trace-42", "private search terms", 10, List.of()));
+      assertEquals(AnswerStatus.SUCCESS, answer.status());
+      assertEquals(1, warnings.list.size());
+      var event = warnings.list.getFirst();
+      assertEquals(Level.WARN, event.getLevel());
+      String message = event.getFormattedMessage();
+      assertTrue(message.contains("requestId=trace-42 skipped=7 accepted=1"));
+      assertTrue(
+          message.contains(
+              "row=1 reason=Illegal character in path at index 24 url=https://news.example/bad path urlSha256="
+                  + ByteString.encodeUtf8(raw).sha256().hex()));
+      assertTrue(
+          message.contains(
+              "row=2 reason=web URL must be HTTP(S) without credentials url=[unavailable]"));
+      assertTrue(message.contains("row=5 "));
+      assertFalse(message.contains("row=6 "));
+      assertFalse(message.contains("private"));
+    } finally {
+      logger.detachAppender(warnings);
+      warnings.stop();
     }
   }
 

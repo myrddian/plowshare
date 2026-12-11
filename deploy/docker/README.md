@@ -329,6 +329,15 @@ To run without search, select only `compose.yaml` and leave
 `PLOWSHARE_SEARCH_LADDER` empty. `compose.search.yaml` also supports deploying
 only the adapter while preparing a server.
 
+When upstream rows fail the hit contract, the adapter emits a warning with the
+provider request ID, counts of skipped and accepted rows, and details for the
+first five rejected rows. Each sample includes the one-based upstream position,
+validation reason, bounded URL preview and SHA-256 of the original URL. The
+preview omits the query and fragment and suppresses credential-bearing or
+unrecognizable authorities. Search terms and result text are excluded. Use the
+request ID to correlate the warning with the search. Configure persistent log
+collection on the deployment host to retain it across container replacements.
+
 ## Optional local SearXNG engine
 
 Only for installations without an existing service, additionally select
