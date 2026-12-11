@@ -110,17 +110,27 @@ class SearxngClient {
     return outbound.toString();
   }
 
-  private static List<Hit> toHits(JsonNode root, int max) {
+  private static List<Hit> toHits(JsonNode root, int max) throws IOException {
+    int rejected = 0;
     List<Hit> hits = new ArrayList<>();
     for (JsonNode result : root.path("results")) {
       if (hits.size() >= max) {
         break;
       }
-      hits.add(
-          new Hit(
-              result.path("url").asText(""),
-              result.path("title").asText(""),
-              result.path("content").asText("")));
+      // Engines supply independent rows. Keep the shared Hit contract and count only usable
+      // rows toward the requested limit, preserving their upstream order.
+      try {
+        hits.add(
+            new Hit(
+                result.path("url").asText(""),
+                result.path("title").asText(""),
+                result.path("content").asText("")));
+      } catch (IllegalArgumentException invalidHit) {
+        rejected++;
+      }
+    }
+    if (hits.isEmpty() && rejected > 0) {
+      throw new IOException("SearXNG returned " + rejected + " invalid results and no usable hits");
     }
     return hits;
   }

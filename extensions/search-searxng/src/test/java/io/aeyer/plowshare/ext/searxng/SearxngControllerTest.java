@@ -126,6 +126,46 @@ class SearxngControllerTest {
   }
 
   @Test
+  void malformed_results_do_not_discard_neighbors_or_consume_the_limit() throws Exception {
+    try (var remote = new MockWebServer()) {
+      remote.enqueue(
+          new MockResponse()
+              .setBody(
+                  """
+          {"results":[{"url":"https://news.example/first"},
+                      {"url":"https://news.example/an invalid path"},
+                      {"url":"https://account:secret@news.example/"},
+                      {"url":"https://news.example/second"},
+                      {"url":"https://news.example/third"}]}
+          """));
+      remote.start();
+      var answer =
+          controllerAt(remote.url("/").toString()).search(new SearchAsk("r1", "q", 2, List.of()));
+      assertEquals(AnswerStatus.SUCCESS, answer.status());
+      assertEquals(
+          List.of("https://news.example/first", "https://news.example/second"),
+          answer.hits().stream().map(Hit::url).toList());
+    }
+  }
+
+  @Test
+  void a_wholly_invalid_result_set_preserves_provider_failure() throws Exception {
+    try (var remote = new MockWebServer()) {
+      remote.enqueue(
+          new MockResponse()
+              .setBody(
+                  """
+          {"results":[{"url":"https://news.example/%zz"}]}
+          """));
+      remote.start();
+      var answer =
+          controllerAt(remote.url("/").toString()).search(new SearchAsk("r1", "q", 2, List.of()));
+      assertEquals(AnswerStatus.FAILED, answer.status());
+      assertEquals("SearXNG returned 1 invalid results and no usable hits", answer.message());
+    }
+  }
+
+  @Test
   void hits_come_back_with_the_three_fields_a_model_reads() throws Exception {
     try (MockWebServer remote = new MockWebServer()) {
       remote.enqueue(
