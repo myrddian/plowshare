@@ -180,9 +180,12 @@ class FakePort:
     async def list(self, kind: str, tags: tuple[str, ...]) -> tuple[Document, ...]:
         return (self.ticket,) if kind == "ticket" else (self.epic,)
 
-    async def validate_epics(self, resources: tuple[str, ...]) -> None:
+    async def validate_epics(
+        self, resources: tuple[str, ...], project_key: str = "default"
+    ) -> None:
         for resource in resources:
-            await self.get("epic", resource)
+            if (await self.get("epic", resource)).project_key != project_key:
+                raise ValueError("An epic is unavailable")
 
     async def get(
         self,

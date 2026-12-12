@@ -1,19 +1,29 @@
 ---
 name: agile-board
-description: Read and maintain tickets and overlapping epic groups in Excalibur through its CLI or granted Information tools.
+description: Read and maintain projects, tickets and overlapping epic groups in Excalibur through its CLI or granted Information tools.
 ---
 
 Use the configured Excalibur Application. Its tickets and epics are typed
 Information documents; assignment is planning metadata and grants no authority.
 The four statuses are backlog, ready, in-progress and done. Reopening is allowed.
 
-For an external coding agent, use `excalibur --help` and its subcommand
-help. Obtain the private configuration path from the user or task environment;
-never guess a server or request their bearer in chat. Run CLI mutations only
+For an external coding agent, start with `excalibur howto` and use
+`excalibur COMMAND ACTION --help` for the exact arguments. Use the configured
+launcher or provide `--config "$AGILE_CONFIG"` before the command on a direct
+installation. Never guess a server or request a bearer in chat. Run CLI mutations only
 within the user's authorized task and configured identity's rights.
 
+Use `projects list` to find the intended board and `projects overview` to
+compare progress. Pass `--project KEY` before each ticket, epic and request
+command. Omission selects Default. A project is a planning board inside the
+configured Plowshare workspace and shares its permissions. Never combine
+epics and tickets from different boards. When authorized, create a board with
+`project create --key KEY --title TITLE --request-id UUID`. The key is
+permanent. Use the originating board for any request recovery.
+
 List with `tickets list` or `epics list`; inspect a selected resource with
-`ticket show <UUID>` and optionally `--body`. Outputs are JSON. Use full UUIDs
+`ticket show <UUID>`. Add `--markdown` for editable source or `--body` for
+extracted text. Data commands return JSON on success. Use full UUIDs
 in commands. Several `--epic` filters intersect, and a ticket can belong to
 several epics without duplication.
 

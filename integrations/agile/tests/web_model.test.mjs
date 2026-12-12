@@ -6,6 +6,9 @@ import {
   visibleTickets,
   epicProgress,
   decodeSnapshot,
+  decodeOverview,
+  decodePending,
+  newProject,
   decodeDocument,
   topicTags,
   bodyForSave,
@@ -30,6 +33,7 @@ test('request identities work without secure-context randomUUID and remain disti
 const id = (n) =>
   `${n.toString(16).padStart(8, '0')}-1111-4111-8111-111111111111`;
 const ticket = (n, tags, changes = {}) => ({
+  project_key: 'default',
   resource: id(n),
   revision: id(n + 100),
   owner: 'fixture',
@@ -50,6 +54,77 @@ const tickets = [
   ticket(2, [`epic:${id(20)}`, 'sdk'], { status: 'done' }),
   ticket(3, [`epic:${id(21)}`, 'websocket'], { assignee: 'Sam' }),
 ];
+const directory = {
+  project: 'fixture',
+  board: 'default',
+  projectsEnabled: true,
+  projects: [
+    { key: 'default', title: 'Default' },
+    { key: 'flight-2', title: 'Flight 2' },
+  ],
+};
+
+test('validate project identity, names and retained board context', () => {
+  assert.deepEqual(newProject('flight-2', 'Flight 2'), directory.projects[1]);
+  for (const key of [
+    '',
+    'default',
+    'A',
+    '-a',
+    '9',
+    'a--b',
+    'b-',
+    'a/b',
+    'x'.repeat(49),
+    null,
+  ])
+    assert.throws(() => newProject(key, 'Title'));
+  for (const title of ['', ' ', ' Name', 'A\nB', 'a'.repeat(101), null])
+    assert.throws(() => newProject('a', title));
+  assert.deepEqual(decodePending({ id: id(1) }), {
+    id: id(1),
+    board: 'default',
+  });
+  const saved = { id: id(2), board: 'flight-2' };
+  assert.deepEqual(decodePending(saved), saved);
+  assert.throws(() => decodePending({ ...saved, board: '../foreign' }));
+});
+
+test('snapshot, direct reads and targeted refresh enforce the selected project', () => {
+  const board = 'flight-2';
+  const row = { ...tickets[0], project_key: board };
+  const snapshot = { ...directory, board, tickets: [row], epics: [] };
+  assert.deepEqual(decodeSnapshot(snapshot, board), snapshot);
+  assert.deepEqual(replaceDocument(snapshot, 'ticket', row), snapshot);
+  assert.throws(() => decodeDocument(row, 'ticket', 'default'));
+  assert.throws(() => replaceDocument(snapshot, 'ticket', tickets[0]));
+  assert.throws(() => decodeSnapshot(snapshot, 'default'));
+  assert.throws(() => decodeSnapshot({ ...snapshot, tickets }, board));
+  assert.throws(() =>
+    decodeSnapshot({ ...snapshot, projects: [directory.projects[0]] }, board),
+  );
+  assert.throws(() =>
+    decodeSnapshot({ ...snapshot, projectsEnabled: false }, board),
+  );
+});
+
+test('overview counts tickets once across statuses and rejects incomplete or malformed data', () => {
+  const rows = directory.projects.map((project) => ({
+    ...project,
+    epics: 2,
+    backlog: 1,
+    ready: 2,
+    in_progress: 3,
+    done: 4,
+  }));
+  const overview = decodeOverview({ projects: rows });
+  assert.equal(overview[1].tickets, 10);
+  assert.equal(overview[1].counts['in-progress'], 3);
+  for (const ready of [-1, 1.5, '1', Number.MAX_SAFE_INTEGER, null])
+    assert.throws(() => decodeOverview({ projects: [{ ...rows[0], ready }] }));
+  for (const projects of [[], [rows[1]], [rows[0], rows[0]], null])
+    assert.throws(() => decodeOverview({ projects }));
+});
 
 test('displayed tag versions stay exact and malformed preconditions are refused', () => {
   for (const version of [0, 4, Number.MAX_SAFE_INTEGER]) {
@@ -74,13 +149,14 @@ test('displayed tag versions stay exact and malformed preconditions are refused'
 });
 
 test('a targeted authorized read replaces one document and preserves other rows', () => {
-  const snapshot = decodeSnapshot({ project: 'fixture', tickets, epics: [] });
+  const snapshot = decodeSnapshot({ ...directory, tickets, epics: [] });
   const updated = { ...tickets[0], revision: id(999), tags: ['changed'] };
   const result = replaceDocument(snapshot, 'ticket', updated);
   assert.deepEqual(result.tickets[0], updated);
   assert.deepEqual(result.tickets.slice(1), tickets.slice(1));
   assert.deepEqual(snapshot.tickets, tickets);
   const added = replaceDocument(result, 'epic', {
+    project_key: 'default',
     resource: id(20),
     revision: id(120),
     owner: 'fixture',
@@ -95,7 +171,7 @@ test('a targeted authorized read replaces one document and preserves other rows'
     /duplicate/,
   );
   const full = decodeSnapshot({
-    project: 'fixture',
+    ...directory,
     tickets: Array.from({ length: 100 }, (_, n) => ticket(n + 1, [])),
     epics: [],
   });
@@ -138,7 +214,7 @@ test('boundary rejects malformed metadata, duplicate identities and nonstring te
   );
   assert.throws(() =>
     decodeSnapshot({
-      project: 'fixture',
+      ...directory,
       tickets: [tickets[0], tickets[0]],
       epics: [],
     }),

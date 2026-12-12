@@ -14,7 +14,7 @@ from test_agile import configuration, uid
 
 from plowshare_agile.board import Board
 from plowshare_agile.journal import Intent, Journal
-from plowshare_agile.model import Document, EpicFields, TicketFields
+from plowshare_agile.model import Document, EpicFields, ProjectFields, TicketFields
 from plowshare_agile.sdk import MutationResult
 from plowshare_agile.web import WebOptions, serve
 
@@ -151,9 +151,12 @@ class PreviewPort:
             raise Refusal("CONFLICT", None)
         return document if body else replace(document, body=None)
 
-    async def validate_epics(self, resources: tuple[str, ...]) -> None:
+    async def validate_epics(
+        self, resources: tuple[str, ...], project_key: str = "default"
+    ) -> None:
         for resource in resources:
-            await self.get("epic", resource)
+            if (await self.get("epic", resource)).project_key != project_key:
+                raise ValueError("An epic is unavailable")
 
     async def editable(self, kind: str, resource: str) -> Document:
         return await self.get(kind, resource, body=True)
@@ -167,14 +170,27 @@ class PreviewPort:
         resource = intent.resource or str(uuid4())
         if intent.action == "create":
             document = Document(
-                resource, str(uuid4()), "maintainer", (), intent.fields, intent.body
+                resource,
+                str(uuid4()),
+                "maintainer",
+                (),
+                intent.fields,
+                intent.body,
+                tags_version=0,
+                project_key=intent.fields.key
+                if isinstance(intent.fields, ProjectFields)
+                else intent.project_key,
             )
         else:
             current = await self.get(
                 intent.kind, resource, intent.expected_revision, body=True
             )
             document = (
-                replace(current, tags=intent.tags)
+                replace(
+                    current,
+                    tags=intent.tags,
+                    tags_version=(current.tags_version or 0) + 1,
+                )
                 if intent.action == "tags"
                 else replace(
                     current,
@@ -200,7 +216,10 @@ class PreviewPort:
 async def main(port: int) -> None:
     with tempfile.TemporaryDirectory() as folder:
         config = replace(
-            configuration(Path(folder)), project="Agile UI fixture · sample data"
+            configuration(Path(folder)),
+            project="Agile UI fixture · sample data",
+            project_type=uid(5),
+            project_version=uid(6),
         )
         board = Board(PreviewPort(), Journal(config, "fixture-sdk-bearer"))
         await serve(

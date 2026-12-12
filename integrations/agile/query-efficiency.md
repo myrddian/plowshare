@@ -29,6 +29,21 @@ metadata limits are generic; Excalibur separately enforces its own smaller
 still probes one extra page to detect overflow; epics request up to 21 entries
 and refuse overflow. Duplicate resources and invalid page boundaries also fail.
 
+## Multiple project boards
+
+With the project schema configured, each board snapshot or overview uses
+one paged metadata selection per kind (project, ticket and epic). A small
+workspace takes three calls regardless of how many projects it contains.
+The public content-type and tag filters cannot match an exact source-name
+prefix. Partition the authorized metadata by immutable source name in the
+app, returning only the requested board or summary counts to the browser.
+Pagination stops after at most 50 projects, 2,000 tickets or 400 epics plus
+one overflow probe per kind. The smaller per-board limits apply after
+partitioning. A named detail or edit also reads the project directory to
+check the current selection. Multi-project creates check the relevant
+kind's capacity before submission. The single-board budgets below describe
+the original configuration without a project schema.
+
 ## Request shapes and waste removed
 
 | Interaction | Before | Current behavior |

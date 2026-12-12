@@ -15,6 +15,14 @@ private token file. Never run this web service with an administrator credential.
 The human manager registers and activates the bundled schemas in that project's
 scope. Keep their returned type/version UUIDs in the private TOML configuration.
 
+For multiple planning boards, the Manager also activates `agile-project`
+from `excalibur schema project`. Add the returned `project_type` and
+`project_version` to the CLI and web configurations. Keep the existing
+workspace, token and journal. Update all clients before enabling project
+creation. Verify `projects list` shows `projectsEnabled` and the Default
+board, then compare `projects overview` with the web UI. See the
+[upgrade instructions](../README.md#working-on-several-projects).
+
 Choose an unused project and FileStore destination for the first installation.
 Retain request UUIDs and receipts for deployment, schema creation/activation and
 token issuance. If credential issuance has an unknown outcome, reconcile the

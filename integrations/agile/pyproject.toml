@@ -24,7 +24,7 @@ where = ["src"]
 include = ["plowshare_agile*"]
 
 [tool.setuptools.package-data]
-plowshare_agile = ["schemas/*.json", "application/plowshare.json", "application/skills/*/SKILL.md", "web/*", "config.example.toml", "py.typed"]
+plowshare_agile = ["HOWTO.md", "schemas/*.json", "application/plowshare.json", "application/skills/*/SKILL.md", "web/*", "config.example.toml", "py.typed"]
 
 [tool.mypy]
 strict = true

@@ -10,14 +10,17 @@ from pathlib import Path
 from uuid import uuid4
 
 from .model import (
-    RECORD_KINDS,
+    ALL_KINDS,
+    DEFAULT_PROJECT,
     Configuration,
     EpicFields,
+    ProjectFields,
     TicketFields,
     body_text,
     choice,
     identity,
     object_fields,
+    project_key,
     read_json,
     tag_version,
     tags,
@@ -29,17 +32,23 @@ class Intent:
     action: str
     kind: str
     request_id: str
-    fields: TicketFields | EpicFields
+    fields: TicketFields | EpicFields | ProjectFields
     resource: str | None = None
     expected_revision: str | None = None
     body: str | None = None
     tags: tuple[str, ...] = ()
     expected_tags_version: int | None = None
+    project_key: str = DEFAULT_PROJECT
 
     def __post_init__(self) -> None:
         choice(self.action, ("create", "revise", "body", "tags"), "action")
-        choice(self.kind, RECORD_KINDS, "document kind")
+        choice(self.kind, ALL_KINDS, "document kind")
         identity(self.request_id)
+        project_key(self.project_key)
+        if self.kind == "project" and (
+            self.action != "create" or not isinstance(self.fields, ProjectFields)
+        ):
+            raise ValueError("Projects require a typed creation intent")
         if (
             self.kind == "ticket"
             and not isinstance(self.fields, TicketFields)
@@ -89,7 +98,9 @@ class Intent:
             else None
         )
         fields_with_version = {
-            k: v for k, v in value.items() if k != "expected_tags_version"
+            k: v
+            for k, v in value.items()
+            if k not in {"expected_tags_version", "project_key"}
         }
         row = object_fields(
             fields_with_version,
@@ -104,13 +115,13 @@ class Intent:
                 "tags",
             },
         )
-        kind = choice(row["kind"], RECORD_KINDS, "document kind")
-        names = (
-            {"title", "kind", "status", "priority", "assignee", "iteration"}
-            if kind == "ticket"
-            else {"title"}
-        )
-        fields = object_fields(row["fields"], names)
+        kind = choice(row["kind"], ALL_KINDS, "document kind")
+        names = {
+            "ticket": {"title", "kind", "status", "priority", "assignee", "iteration"},
+            "epic": {"title"},
+            "project": {"key", "title"},
+        }
+        fields = object_fields(row["fields"], names[kind])
         entries = row["tags"]
         if not isinstance(entries, list) or not all(
             isinstance(v, str) for v in entries
@@ -126,7 +137,9 @@ class Intent:
             identity(row["request_id"]),
             TicketFields.decode(fields)
             if kind == "ticket"
-            else EpicFields.decode(fields),
+            else EpicFields.decode(fields)
+            if kind == "epic"
+            else ProjectFields.decode(fields),
             None if row["resource"] is None else identity(row["resource"]),
             None
             if row["expected_revision"] is None
@@ -134,6 +147,7 @@ class Intent:
             body,
             tags(checked_tags),
             None if version is None else tag_version(version),
+            project_key(value.get("project_key", DEFAULT_PROJECT)),
         )
 
 
@@ -147,6 +161,7 @@ class Journal:
 
     def __init__(self, config: Configuration, credential: str):
         self.root = config.state_directory
+        self.projects_enabled = config.project_type is not None
         if not credential or credential != credential.strip():
             raise ValueError("A credential is required to bind request recovery")
         binding = {
@@ -162,18 +177,37 @@ class Journal:
             json.dumps(binding, sort_keys=True).encode()
         ).hexdigest()
 
+        # Preserve old bindings on upgrade. A new project or a scoped intent
+        # must also pin the project schema used when the intent was admitted.
+        self.project_binding = hashlib.sha256(
+            json.dumps(
+                [self.binding, config.project_type, config.project_version]
+            ).encode()
+        ).hexdigest()
+
+    def _binding(self, intent: Intent) -> str:
+        if intent.kind == "project" or intent.project_key != DEFAULT_PROJECT:
+            if not self.projects_enabled:
+                raise ValueError(
+                    "Configure the agile-project schema to enable projects"
+                )
+            return self.project_binding
+        return self.binding
+
     def _path(self, request: str) -> Path:
         return self.root / (identity(request) + ".json")
 
     def _record(self, intent: Intent, outcome: str) -> bytes:
         retained = asdict(intent)
+        if intent.project_key == DEFAULT_PROJECT:
+            retained.pop("project_key")
         if intent.expected_tags_version is None:
             retained.pop("expected_tags_version")
         return (
             json.dumps(
                 {
                     "version": 1,
-                    "binding": self.binding,
+                    "binding": self._binding(intent),
                     "intent": retained,
                     "outcome": outcome,
                 },
@@ -188,6 +222,7 @@ class Journal:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.root.stat().st_mode & 0o077:
             raise ValueError("Request directory must be private (mode 700)")
+        record = self._record(intent, "pending")
         path = self._path(intent.request_id)
         try:
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -196,7 +231,7 @@ class Journal:
                 "Request already retained; use request show or request recover"
             ) from None
         with os.fdopen(descriptor, "wb") as output:
-            output.write(self._record(intent, "pending"))
+            output.write(record)
             output.flush()
             os.fsync(output.fileno())
 
@@ -207,13 +242,13 @@ class Journal:
         row = object_fields(
             read_json(path), {"version", "binding", "intent", "outcome"}
         )
+        intent = Intent.decode(row["intent"])
         if (
             type(row["version"]) is not int
             or row["version"] != 1
-            or row["binding"] != self.binding
+            or row["binding"] != self._binding(intent)
         ):
             raise ValueError("Request belongs to another configuration")
-        intent = Intent.decode(row["intent"])
         if intent.request_id != request:
             raise ValueError("Request file identity differs")
         return intent, choice(
