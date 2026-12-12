@@ -4,6 +4,9 @@ import {
   priorities,
   labels,
   decodeSnapshot,
+  decodeOverview,
+  decodePending,
+  newProject,
   decodeDocument,
   decodeResult,
   replaceDocument,
@@ -14,13 +17,13 @@ import {
   filterCount,
   bodyForSave,
   requestIdentity,
-  uuid,
 } from './model.mjs';
 import { PendingReads } from './reads.mjs';
 
 const $ = (id) => document.getElementById(id);
 const state = {
   snapshot: null,
+  overview: null,
   filters: emptyFilters(),
   view: 'board',
   csrf: '',
@@ -62,6 +65,7 @@ function report(error) {
       : 'The workspace could not complete that action.';
   notice(message, true);
   if ($('createDialog').open) $('createError').textContent = message;
+  if ($('projectDialog').open) $('projectError').textContent = message;
 }
 class ApiError extends Error {
   constructor(status, value) {
@@ -82,8 +86,18 @@ class ApiError extends Error {
     this.pending = value?.pending !== false;
   }
 }
-async function api(path, { method = 'GET', payload, requestId, signal } = {}) {
+async function api(
+  path,
+  {
+    method = 'GET',
+    payload,
+    requestId,
+    signal,
+    board = state.snapshot?.board ?? 'default',
+  } = {},
+) {
   const headers = { Accept: 'application/json' };
+  if (path.startsWith('/api/')) headers['X-Agile-Project'] = board;
   if (payload !== undefined) headers['Content-Type'] = 'application/json';
   if (method !== 'GET' && state.csrf) headers['X-Agile-CSRF'] = state.csrf;
   if (requestId) headers['X-Agile-Request'] = requestId;
@@ -121,8 +135,7 @@ function pendingKey() {
 function loadPending() {
   const saved = localStorage.getItem(pendingKey());
   if (!saved) return null;
-  const value = JSON.parse(saved);
-  return { id: uuid(value.id) };
+  return decodePending(JSON.parse(saved));
 }
 function setPending(value) {
   if (value) localStorage.setItem(pendingKey(), JSON.stringify(value));
@@ -134,13 +147,18 @@ function updateBusy() {
   for (const button of document.querySelectorAll('[data-write]'))
     button.disabled = state.busy || !!state.pending || !state.snapshot;
   $('recover').disabled = state.busy;
+  $('projectSelect').disabled =
+    state.busy || !!state.pending || !state.snapshot;
+  $('overviewNav').disabled = state.busy || !!state.pending || !state.snapshot;
+  for (const button of document.querySelectorAll('#overview button'))
+    button.disabled = state.busy || !!state.pending;
   for (const control of document.querySelectorAll(
-    '#metadataForm input, #metadataForm select, #metadataForm textarea, .membership-form input, #createForm input, #createForm select, #createForm textarea, #cancelCreate, #cancelCreateBottom, #logout, #reloadDetail, #closeDetail',
+    '#metadataForm input, #metadataForm select, #metadataForm textarea, .membership-form input, #createForm input, #createForm select, #createForm textarea, #projectForm input, #cancelProject, #cancelCreate, #cancelCreateBottom, #logout, #reloadDetail, #closeDetail, #refresh, #boardNav, #epicsNav',
   ))
     control.disabled = state.busy;
   $('pending').hidden = !state.pending || state.busy;
   $('pendingText').textContent = state.pending
-    ? `Your edits are preserved. Check request ${state.pending.id.slice(0, 8)} before another save.`
+    ? `Check request ${state.pending.id.slice(0, 8)} in ${state.pending.board} before another save.`
     : '';
 }
 async function mutate(path, payload) {
@@ -149,7 +167,7 @@ async function mutate(path, payload) {
   if (state.pending || state.busy)
     throw new Error('Check the saved request before starting another save.');
   const id = requestIdentity(crypto);
-  setPending({ id }); // Retain identity before sending; no automatic mutation retry.
+  setPending({ id, board: state.snapshot.board }); // Recovery stays bound to the original board across tabs.
   return sendMutation(path, { ...payload, requestId: id }, id);
 }
 async function sendMutation(path, payload, id) {
@@ -158,7 +176,12 @@ async function sendMutation(path, payload, id) {
   notice('Saving…');
   try {
     const result = decodeResult(
-      await api(path, { method: 'POST', payload, requestId: id }),
+      await api(path, {
+        method: 'POST',
+        payload,
+        requestId: id,
+        board: state.pending.board,
+      }),
     );
     if (result.request_id !== id)
       throw new Error(
@@ -169,6 +192,7 @@ async function sendMutation(path, payload, id) {
     state.generation += 1;
     reads.invalidate([
       '/api/board',
+      '/api/projects/overview',
       ...['ticket', 'epic'].flatMap((kind) => [
         `/api/documents/${kind}/${result.resource}`,
         `/api/documents/${kind}/${result.resource}?body=1`,
@@ -185,11 +209,58 @@ async function sendMutation(path, payload, id) {
     updateBusy();
   }
 }
-async function refreshBoard() {
+async function refreshBoard(
+  board = state.snapshot?.board ?? 'default',
+  { switching = false } = {},
+) {
   const generation = ++state.generation;
-  const snapshot = decodeSnapshot(await reads.read('/api/board'));
+  const changing = board !== state.snapshot?.board;
+  // A switch never shares pending reads with another project. Publish the
+  // selector, board and filters together only once the new board is validated.
+  if (changing) reads.invalidate();
+  const result = changing
+    ? await api('/api/board', { board })
+    : await reads.read('/api/board');
   if (generation !== state.generation) return;
+  const snapshot = decodeSnapshot(result, board);
+  if (snapshot.project !== state.project)
+    throw new Error('The board belongs to another workspace.');
+  if (changing || switching) resetFilters();
+  state.overview = null;
+  if (changing || switching || state.view === 'overview') state.view = 'board';
   applySnapshot(snapshot);
+}
+async function switchBoard(board) {
+  if (state.pending || !closeDetail()) return;
+  notice('Opening project…');
+  state.busy = true;
+  updateBusy();
+  try {
+    await refreshBoard(board, { switching: true });
+    notice('');
+  } finally {
+    state.busy = false;
+    updateBusy();
+  }
+}
+
+async function showOverview() {
+  if (state.pending || !closeDetail()) return;
+  const generation = ++state.generation;
+  state.busy = true;
+  updateBusy();
+  notice('Loading projects…');
+  try {
+    const overview = decodeOverview(await reads.read('/api/projects/overview'));
+    if (generation !== state.generation) return;
+    state.overview = overview;
+    state.view = 'overview';
+    notice('');
+    render();
+  } finally {
+    state.busy = false;
+    updateBusy();
+  }
 }
 function applySnapshot(snapshot) {
   state.snapshot = snapshot;
@@ -213,6 +284,7 @@ async function refreshDocument(kind, resource) {
     const document = decodeDocument(
       await reads.read(`/api/documents/${kind}/${resource}`),
       kind,
+      state.snapshot.board,
     );
     if (generation !== state.generation) return;
     if (document.resource !== resource)
@@ -257,28 +329,108 @@ function fillSelect(id, values, first, selected) {
   }
   select.value = selected;
 }
-function render() {
-  if (!state.snapshot) return;
-  const { tickets, epics } = state.snapshot;
-  const shown = visibleTickets(tickets, state.filters);
-  $('boardNav').classList.toggle('active', state.view === 'board');
-  $('epicsNav').classList.toggle('active', state.view === 'epics');
-  for (const name of ['board', 'epics'])
-    $(name === 'board' ? 'boardNav' : 'epicsNav').setAttribute(
-      'aria-current',
-      state.view === name ? 'page' : 'false',
-    );
-  $('viewLabel').textContent = state.view.toUpperCase();
-  $('pageTitle').textContent =
-    state.view === 'board' ? 'The work ahead' : 'Ideas, connected';
-  $('pageSubtitle').textContent =
-    state.view === 'board'
-      ? 'A clear view of what matters next.'
-      : 'Shared outcomes, with room for work to overlap.';
-  $('newDocument').textContent =
-    state.view === 'board' ? '+ New ticket' : '+ New epic';
+function renderProjects() {
+  const { board, projects, projectsEnabled } = state.snapshot;
+  const all = state.view === 'overview';
+  const directory = state.overview ?? projects;
+  $('projectSelect').replaceChildren(
+    ...directory.map(({ key, title }) => {
+      const option = node(
+        'option',
+        title.toLowerCase() === key ? title : `${title} · ${key}`,
+      );
+      option.value = key;
+      return option;
+    }),
+  );
+  $('projectSelect').value = board;
+  $('projectSetup').hidden = projectsEnabled;
+  $('overviewNav').hidden = !projectsEnabled;
+  $('newProject').hidden = !projectsEnabled;
+  for (const id of [
+    'epicHeading',
+    'epicHint',
+    'epicFilters',
+    'toolbar',
+    'selectionRow',
+    'pageFooter',
+  ])
+    $(id).hidden = all;
+  $('overview').hidden = !all;
   $('board').hidden = state.view !== 'board';
   $('epics').hidden = state.view !== 'epics';
+  for (const name of ['board', 'epics', 'overview']) {
+    const button = $(name + 'Nav');
+    button.classList.toggle('active', state.view === name);
+    button.setAttribute('aria-current', state.view === name ? 'page' : 'false');
+  }
+  $('viewLabel').textContent = state.view.toUpperCase();
+  $('newDocument').textContent = all
+    ? '+ New project'
+    : state.view === 'board'
+      ? '+ New ticket'
+      : '+ New epic';
+  if (all) {
+    $('pageTitle').textContent = 'All projects';
+    $('pageSubtitle').textContent =
+      'Open a board to manage its tickets and epics.';
+    $('overview').replaceChildren(...state.overview.map(projectCard));
+    return;
+  }
+  const project = projects.find((row) => row.key === board);
+  $('pageTitle').textContent = project.title;
+  $('pageSubtitle').textContent =
+    state.view === 'board' ? `Ticket board · ${board}` : `Epics · ${board}`;
+}
+
+function projectCard(project) {
+  const card = node('article', undefined, 'epic-card project-card');
+  const { key, title, epics, tickets, counts } = project;
+  const button = node('button', 'Open board →', 'text-button');
+  button.setAttribute('aria-label', `Open board for ${title} (${key})`);
+  on(button, 'click', () => switchBoard(key));
+  const bar = node('progress');
+  bar.max = tickets || 1;
+  bar.value = counts.done;
+  bar.setAttribute('aria-label', `${title} completion`);
+  const summary = node('div', undefined, 'project-counts');
+  for (const status of statuses) {
+    const row = node('div', undefined, `status-${status}`);
+    row.append(
+      node('span', '', 'status-dot'),
+      node('span', labels[status]),
+      node('strong', String(counts[status])),
+    );
+    summary.append(row);
+  }
+  const footer = node('div', undefined, 'epic-footer');
+  footer.append(
+    node('span', `${epics} ${epics === 1 ? 'epic' : 'epics'}`, 'fine-print'),
+    button,
+  );
+  card.append(
+    node('p', key, 'eyebrow'),
+    node('h2', title),
+    node(
+      'p',
+      tickets ? `${counts.done} of ${tickets} tickets done` : 'No tickets yet',
+      'muted',
+    ),
+    bar,
+    summary,
+    footer,
+  );
+  return card;
+}
+function render() {
+  if (!state.snapshot) return;
+  renderProjects();
+  if (state.view === 'overview') {
+    updateBusy();
+    return;
+  }
+  const { tickets, epics } = state.snapshot;
+  const shown = visibleTickets(tickets, state.filters);
   $('ticketCount').textContent = `${shown.length} of ${tickets.length} tickets`;
   $('clearFilters').hidden = filterCount(state.filters) === 0;
   fillSelect(
@@ -585,13 +737,14 @@ async function openDocument(
   );
   // All metadata is already on the board. Reusing visible fields discloses no
   // new data; body reads, explicit Reload and every write still go to the server.
-  const selected = decodeDocument(
+  const result =
     !reload && cached
       ? cached
-      : await reads.read(`/api/documents/${kind}/${resource}`),
-    kind,
-  );
+      : await reads.read(`/api/documents/${kind}/${resource}`);
   if (state.selected !== selection) return;
+  const selected = decodeDocument(result, kind, state.snapshot.board);
+  if (selected.resource !== resource)
+    throw new Error('The read returned another document.');
   state.selected.document = selected;
   renderDetail();
 }
@@ -643,12 +796,15 @@ function renderDetail() {
   on(loadBody, 'click', async () => {
     const selection = state.selected;
     const selectedResource = doc.resource;
-    const loaded = decodeDocument(
-      await reads.read(`/api/documents/${kind}/${selectedResource}?body=1`),
-      kind,
+    const result = await reads.read(
+      `/api/documents/${kind}/${selectedResource}?body=1`,
     );
     if (state.selected !== selection) return;
-    if (loaded.revision !== state.selected.document.revision)
+    const loaded = decodeDocument(result, kind, state.snapshot.board);
+    if (
+      loaded.resource !== selectedResource ||
+      loaded.revision !== state.selected.document.revision
+    )
       throw new Error(
         'A newer document revision is available. Reload and review before editing its body.',
       );
@@ -821,12 +977,68 @@ function openCreate(kind, status = 'backlog') {
   updateBusy();
   $('createDialog').showModal();
 }
+function openProject() {
+  if (state.pending || !state.snapshot?.projectsEnabled || !closeDetail())
+    return;
+  $('projectForm').reset();
+  $('projectError').textContent = '';
+  $('projectDialog').showModal();
+}
+on($('projectName'), 'input', () => {
+  if ($('projectKey').dataset.edited) return;
+  $('projectKey').value = $('projectName')
+    .value.toLowerCase()
+    .replace(/^[^a-z]+/, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .slice(0, 48)
+    .replace(/-$/, '');
+});
+on($('projectKey'), 'input', () => {
+  $('projectKey').dataset.edited = 'true';
+});
+on($('projectDialog'), 'close', () => {
+  delete $('projectKey').dataset.edited;
+});
+on($('projectDialog'), 'cancel', (event) => {
+  if (state.busy) event.preventDefault();
+});
+on($('cancelProject'), 'click', () => $('projectDialog').close());
+on($('projectForm'), 'submit', async (event) => {
+  event.preventDefault();
+  const project = newProject(
+    $('projectKey').value,
+    $('projectName').value.trim(),
+  );
+  if (
+    (state.overview ?? state.snapshot.projects).some(
+      ({ key }) => key === project.key,
+    )
+  )
+    throw new Error('A project already uses this key. Choose another key.');
+  await mutate('/api/projects', project);
+  $('projectDialog').close();
+  try {
+    await switchBoard(project.key);
+  } catch (error) {
+    throw new Error('Project saved. Refresh to find its board.', {
+      cause: error,
+    });
+  }
+});
+on($('newProject'), 'click', openProject);
+on($('projectSelect'), 'change', async () => {
+  const board = $('projectSelect').value;
+  $('projectSelect').value = state.snapshot.board;
+  await switchBoard(board);
+});
+on($('overviewNav'), 'click', showOverview);
 async function signedIn(session) {
   if (typeof session.csrf !== 'string' || typeof session.project !== 'string')
     throw new Error('Invalid workspace session.');
   reads.invalidate();
   state.generation += 1;
   state.snapshot = null;
+  state.overview = null;
   state.selected = null;
   state.csrf = session.csrf;
   state.project = session.project;
@@ -834,9 +1046,17 @@ async function signedIn(session) {
   $('workspace').textContent = session.project;
   $('login').hidden = true;
   $('shell').hidden = false;
+  $('loading').hidden = false;
+  notice('');
   updateBusy();
-  await refreshBoard();
-  updateBusy();
+  try {
+    await refreshBoard(state.pending?.board ?? 'default');
+  } catch (error) {
+    // Login succeeded. Keep Refresh and receipt recovery available even if
+    // loading the first project failed.
+    $('loading').hidden = true;
+    report(error);
+  }
 }
 on($('loginForm'), 'submit', async (event) => {
   event.preventDefault();
@@ -862,17 +1082,26 @@ on($('epicsNav'), 'click', () => {
   render();
 });
 on($('refresh'), 'click', async () => {
-  await refreshBoard();
+  if (state.view === 'overview') return showOverview();
+  await refreshBoard(
+    state.snapshot?.board ?? state.pending?.board ?? 'default',
+  );
   notice('Workspace refreshed. Unsaved document edits are preserved.');
 });
 on($('newDocument'), 'click', () =>
-  openCreate(state.view === 'board' ? 'ticket' : 'epic'),
+  state.view === 'overview'
+    ? openProject()
+    : openCreate(state.view === 'board' ? 'ticket' : 'epic'),
 );
 on($('newEpic'), 'click', () => openCreate('epic'));
-on($('clearFilters'), 'click', () => {
+function resetFilters() {
   state.filters = emptyFilters();
   $('kindFilter').value = '';
   $('search').value = '';
+  $('tagPicker').open = false;
+}
+on($('clearFilters'), 'click', () => {
+  resetFilters();
   render();
 });
 for (const [id, key] of [
@@ -929,11 +1158,33 @@ on($('logout'), 'click', async () => {
   state.generation += 1;
   state.csrf = '';
   state.snapshot = null;
+  state.view = 'board';
+  state.overview = null;
   state.selected = null;
   state.dirty.clear();
   $('shell').hidden = true;
+  // A subsequent login may select a different project or fail to load.
+  // Do not expose the old board while waiting for an authorized response.
+  for (const id of [
+    'projectSelect',
+    'overview',
+    'board',
+    'epics',
+    'epicFilters',
+    'tagFilters',
+    'filterChips',
+    'detailContent',
+    'pageTitle',
+    'pageSubtitle',
+    'ticketCount',
+    'assigneeFilter',
+    'iterationFilter',
+  ])
+    $(id).replaceChildren();
+  resetFilters();
   $('detail').hidden = true;
   $('createDialog').close();
+  $('projectDialog').close();
   $('login').hidden = false;
 });
 window.addEventListener('beforeunload', (event) => {

@@ -49,6 +49,24 @@
           <span class="workspace-dot"></span
           ><span id="workspace">Workspace</span>
         </div>
+        <div class="project-picker">
+          <label for="projectSelect">Project</label>
+          <select id="projectSelect" disabled></select>
+          <button
+            id="newProject"
+            class="icon-button"
+            aria-label="New project"
+            title="New project"
+            data-write
+            hidden
+          >
+            +
+          </button>
+        </div>
+        <p class="project-setup" id="projectSetup" hidden>
+          Ask your workspace manager to configure the project schema to add more
+          boards.
+        </p>
         <nav aria-label="Workspace views">
           <button id="boardNav" class="nav-item active" aria-current="page">
             <span aria-hidden="true">▤</span> Board
@@ -56,14 +74,24 @@
           <button id="epicsNav" class="nav-item">
             <span aria-hidden="true">◈</span> Epics
           </button>
+          <button id="overviewNav" class="nav-item" hidden>
+            <span aria-hidden="true">▦</span> Projects
+          </button>
         </nav>
-        <div class="sidebar-section">
+        <div class="sidebar-section" id="epicHeading">
           <span>EPIC FILTERS</span
-          ><button id="newEpic" class="icon-button" aria-label="Create epic">
+          ><button
+            id="newEpic"
+            class="icon-button"
+            aria-label="Create epic"
+            data-write
+          >
             +
           </button>
         </div>
-        <p class="sidebar-hint">Select together to find shared work.</p>
+        <p class="sidebar-hint" id="epicHint">
+          Select together to find shared work.
+        </p>
         <div id="epicFilters" class="epic-filters"></div>
         <div class="sidebar-bottom">
           <span class="workspace-dot"></span><span>Maintainer workspace</span
@@ -83,7 +111,9 @@
           <div class="header-actions">
             <button id="refresh" class="secondary">
               ↻ <span>Refresh</span></button
-            ><button id="newDocument" class="primary">+ New ticket</button>
+            ><button id="newDocument" class="primary" data-write>
+              + New ticket
+            </button>
           </div>
         </header>
         <div id="pending" class="pending" role="alert" hidden>
@@ -94,7 +124,17 @@
           <button id="recover" class="secondary">Check saved request</button>
         </div>
         <p id="status" role="status" class="status" hidden></p>
-        <section class="toolbar" aria-label="Intersecting ticket filters">
+        <section
+          id="overview"
+          class="projects-grid"
+          aria-label="All projects"
+          hidden
+        ></section>
+        <section
+          id="toolbar"
+          class="toolbar"
+          aria-label="Intersecting ticket filters"
+        >
           <label class="search-label"
             ><span aria-hidden="true">⌕</span
             ><input
@@ -126,7 +166,7 @@
             <div id="tagFilters" class="tag-options"></div>
           </details>
         </section>
-        <div class="selection-row">
+        <div class="selection-row" id="selectionRow">
           <div id="filterChips" class="chips"></div>
           <div class="selection-count">
             <span id="ticketCount">Loading…</span
@@ -143,7 +183,7 @@
           aria-label="Epics"
           hidden
         ></section>
-        <footer class="page-footer">
+        <footer class="page-footer" id="pageFooter">
           One ticket can belong to several epics. Every view follows the same
           work.
         </footer>
@@ -166,6 +206,48 @@
       </div>
       <div id="detailContent"></div>
     </aside>
+
+    <dialog id="projectDialog" aria-labelledby="projectTitle">
+      <form id="projectForm">
+        <p class="eyebrow">NEW PROJECT</p>
+        <h2 id="projectTitle">Create a project</h2>
+        <p class="muted">
+          Each project has its own tickets and epics. Everyone with access to
+          this workspace can use every project.
+        </p>
+        <label
+          >Project name<input
+            id="projectName"
+            required
+            maxlength="100"
+            placeholder="Release planning"
+            autofocus
+        /></label>
+        <label
+          >Project key<input
+            id="projectKey"
+            required
+            maxlength="48"
+            placeholder="release-planning"
+            aria-describedby="keyHint"
+            autocapitalize="none"
+            spellcheck="false"
+        /></label>
+        <p id="keyHint" class="fine-print">
+          Use lowercase letters, numbers and single hyphens. This permanent key
+          identifies the project in the CLI.
+        </p>
+        <p id="projectError" class="error-text" role="alert"></p>
+        <div class="dialog-actions">
+          <button id="cancelProject" type="button" class="secondary">
+            Cancel
+          </button>
+          <button type="submit" class="primary" data-write>
+            Create project
+          </button>
+        </div>
+      </form>
+    </dialog>
 
     <dialog id="createDialog">
       <form id="createForm">

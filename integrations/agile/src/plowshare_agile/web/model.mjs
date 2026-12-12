@@ -53,9 +53,92 @@ function tagVersion(value) {
     throw new Error('Invalid tag version.');
   return value;
 }
-export function decodeDocument(value, kind) {
+export function projectKey(value) {
+  if (
+    typeof value !== 'string' ||
+    value.length > 48 ||
+    !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(value)
+  )
+    throw new Error(
+      'Use a project key starting with a letter, with lowercase letters, numbers and single hyphens.',
+    );
+  return value;
+}
+
+export function newProject(key, title) {
+  if (projectKey(key) === 'default')
+    throw new Error('The key “default” is reserved. Choose another key.');
+  return { key, title: projectTitle(title) };
+}
+
+function projectTitle(value) {
+  if (
+    typeof value !== 'string' ||
+    !value ||
+    value.trim() !== value ||
+    [...value].length > 100 ||
+    /[\x00-\x1f]/.test(value)
+  )
+    throw new Error(
+      'Enter a project name of up to 100 characters without surrounding spaces.',
+    );
+  return value;
+}
+
+// Older pending saves predate the selector and always belong to Default.
+export function decodePending(value) {
+  const row = record(value);
+  return {
+    id: uuid(row.id),
+    board: row.board === undefined ? 'default' : projectKey(row.board),
+  };
+}
+
+function projects(values) {
+  if (!Array.isArray(values) || !values.length || values.length > 51)
+    throw new Error('Invalid list of projects.');
+  const result = values.map((value) => {
+    const row = record(value);
+    return { key: projectKey(row.key), title: projectTitle(row.title) };
+  });
+  const keys = new Set(result.map((project) => project.key));
+  if (!keys.has('default') || keys.size !== result.length)
+    throw new Error('The project list is incomplete or has duplicate keys.');
+  return result;
+}
+
+function count(number) {
+  if (!Number.isSafeInteger(number) || number < 0)
+    throw new Error('Invalid project count.');
+  return number;
+}
+
+export function decodeOverview(value) {
+  const rows = record(value).projects;
+  return projects(rows).map((project, index) => {
+    const row = rows[index];
+    const counts = {
+      backlog: count(row.backlog),
+      ready: count(row.ready),
+      'in-progress': count(row.in_progress),
+      done: count(row.done),
+    };
+    return {
+      ...project,
+      epics: count(row.epics),
+      counts,
+      tickets: count(
+        statuses.reduce((total, status) => total + counts[status], 0),
+      ),
+    };
+  });
+}
+
+export function decodeDocument(value, kind, board = 'default') {
   const row = record(value),
     meta = record(row.fields);
+  if (projectKey(row.project_key) !== board)
+    throw new Error('The document belongs to another project.');
   if (
     !Array.isArray(row.tags) ||
     row.tags.length > 32 ||
@@ -79,6 +162,7 @@ export function decodeDocument(value, kind) {
   )
     throw new Error('Invalid document body.');
   return {
+    project_key: board,
     resource: uuid(row.resource),
     revision: uuid(row.revision),
     owner: string(row.owner),
@@ -92,8 +176,17 @@ export function decodeDocument(value, kind) {
     body: row.body,
   };
 }
-export function decodeSnapshot(value) {
+export function decodeSnapshot(value, expectedBoard = 'default') {
   const row = record(value);
+  const board = projectKey(row.board);
+  const directory = projects(row.projects);
+  if (
+    board !== expectedBoard ||
+    !directory.some((project) => project.key === board) ||
+    typeof row.projectsEnabled !== 'boolean' ||
+    (!row.projectsEnabled && directory.length !== 1)
+  )
+    throw new Error('The response does not match the selected project.');
   if (
     !Array.isArray(row.tickets) ||
     row.tickets.length > 100 ||
@@ -101,14 +194,21 @@ export function decodeSnapshot(value) {
     row.epics.length > 20
   )
     throw new Error('Workspace exceeds the supported board size.');
-  const tickets = row.tickets.map((v) => decodeDocument(v, 'ticket'));
-  const epics = row.epics.map((v) => decodeDocument(v, 'epic'));
+  const tickets = row.tickets.map((v) => decodeDocument(v, 'ticket', board));
+  const epics = row.epics.map((v) => decodeDocument(v, 'epic', board));
   if (
     new Set([...tickets, ...epics].map((v) => v.resource)).size !==
     tickets.length + epics.length
   )
     throw new Error('Workspace contains duplicate documents.');
-  return { project: string(row.project), tickets, epics };
+  return {
+    project: string(row.project),
+    board,
+    projects: directory,
+    projectsEnabled: row.projectsEnabled,
+    tickets,
+    epics,
+  };
 }
 export function replaceDocument(snapshot, kind, document) {
   const key = kind === 'ticket' ? 'tickets' : 'epics';
@@ -116,14 +216,17 @@ export function replaceDocument(snapshot, kind, document) {
   const found = current.some((value) => value.resource === document.resource);
   // Re-run the normal bounds/identity decoder, including cross-kind duplicates.
   // Replace from an authorized read, never from an optimistic mutation payload.
-  return decodeSnapshot({
-    ...snapshot,
-    [key]: found
-      ? current.map((value) =>
-          value.resource === document.resource ? document : value,
-        )
-      : [...current, document],
-  });
+  return decodeSnapshot(
+    {
+      ...snapshot,
+      [key]: found
+        ? current.map((value) =>
+            value.resource === document.resource ? document : value,
+          )
+        : [...current, document],
+    },
+    snapshot.board,
+  );
 }
 export function decodeResult(value) {
   const row = record(value);

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 from aiohttp import CookieJar
 from aiohttp.test_utils import TestClient, TestServer
 from plowshare import Delivery, Refusal, TransportError
+from preview import PreviewPort
 from test_agile import FakePort, configuration, uid
 
 from plowshare_agile.board import Board
@@ -368,6 +369,77 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status, 200)
         self.assertEqual(self.port.calls[-1].tags, ("epic:" + uid(20), "websocket"))
+
+    async def test_project_api_keeps_the_same_session_on_independent_boards(
+        self,
+    ) -> None:
+        self.ui.board = Board(
+            PreviewPort(),
+            Journal(
+                replace(self.config, project_type=uid(5), project_version=uid(6)),
+                "fixture",
+            ),
+        )
+        self.assertEqual((await self.client.get("/api/projects/overview")).status, 401)
+        await self.login()
+        payload = {"requestId": uid(81), "key": "alpha", "title": "Alpha"}
+        self.assertEqual(
+            (await self.client.post("/api/projects", json=payload)).status, 403
+        )
+        self.assertEqual(
+            (
+                await self.client.post(
+                    "/api/projects", headers=self.headers(uid(81)), json=payload
+                )
+            ).status,
+            200,
+        )
+        project = {"X-Agile-Project": "alpha"}
+        response = await self.client.get("/api/board", headers=project)
+        row = await response.json()
+        self.assertEqual(
+            (row["board"], row["tickets"], row["epics"]), ("alpha", [], [])
+        )
+        self.assertTrue(row["projectsEnabled"])
+        self.assertEqual(len(row["projects"]), 2)
+        for key in ("missing", "../alpha", ""):
+            invalid = await self.client.get(
+                "/api/board", headers={"X-Agile-Project": key}
+            )
+            self.assertEqual(invalid.status, 400)
+        wrong = await self.client.get(
+            "/api/documents/ticket/" + uid(10) + "?body=1", headers=project
+        )
+        self.assertEqual(wrong.status, 400)
+        self.assertNotIn("body", await wrong.json())
+        created = await self.client.post(
+            "/api/documents",
+            headers=self.headers(uid(82)) | project,
+            json={
+                "requestId": uid(82),
+                "kind": "ticket",
+                "fields": asdict(TicketFields("New")),
+                "body": "Scope",
+            },
+        )
+        self.assertEqual(created.status, 200)
+        receipt = await created.json()
+        resource = receipt["resource"]
+        refused = await self.client.post(
+            "/api/tickets/" + resource + "/epics",
+            headers=self.headers(uid(83)) | project,
+            json={
+                "requestId": uid(83),
+                "expectedRevision": receipt["revision"],
+                "expectedTagsVersion": 0,
+                "epics": [uid(20)],
+            },
+        )
+        self.assertEqual(refused.status, 400)
+        default = await self.client.get("/api/board")
+        self.assertEqual(len((await default.json())["tickets"]), 6)
+        response = await self.client.get("/api/projects/overview")
+        self.assertEqual((await response.json())["projects"][1]["backlog"], 1)
 
     async def test_sign_out_invalidates_the_session(self) -> None:
         await self.login()

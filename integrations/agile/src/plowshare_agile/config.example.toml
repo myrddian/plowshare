@@ -6,3 +6,8 @@ ticket_type = "REPLACE_WITH_TICKET_TYPE_UUID"
 ticket_version = "REPLACE_WITH_ACTIVE_TICKET_VERSION_UUID"
 epic_type = "REPLACE_WITH_EPIC_TYPE_UUID"
 epic_version = "REPLACE_WITH_ACTIVE_EPIC_VERSION_UUID"
+
+# Enable named Excalibur projects by supplying both IDs after a Manager
+# activates agile-project in the same Plowshare workspace.
+# project_type = "REPLACE_WITH_PROJECT_TYPE_UUID"
+# project_version = "REPLACE_WITH_ACTIVE_PROJECT_VERSION_UUID"

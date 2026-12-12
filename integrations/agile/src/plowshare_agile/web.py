@@ -21,14 +21,17 @@ from plowshare import Refusal, TransportError
 from .board import Board, RevisionConflict
 from .journal import Intent
 from .model import (
+    DEFAULT_PROJECT,
     RECORD_KINDS,
     Configuration,
     EpicFields,
+    ProjectFields,
     TicketFields,
     body_text,
     choice,
     identity,
     object_fields,
+    project_key,
     tag_version,
     text,
 )
@@ -245,6 +248,8 @@ class WebUI:
                 web.get("/session", self.session),
                 web.delete("/session", self.logout),
                 web.get("/api/board", self.snapshot),
+                web.get("/api/projects/overview", self.overview),
+                web.post("/api/projects", self.create_project),
                 web.get("/api/documents/{kind}/{resource}", self.document),
                 web.post("/api/documents", self.create),
                 web.post("/api/documents/{kind}/{resource}", self.update),
@@ -312,15 +317,45 @@ class WebUI:
         response.del_cookie("agile_session")
         return response
 
+    @staticmethod
+    def _key(request: web.Request) -> str:
+        keys = request.headers.getall("X-Agile-Project", [])
+        if len(keys) > 1:
+            raise ValueError("Choose a single project")
+        return project_key(keys[0] if keys else DEFAULT_PROJECT)
+
+    async def overview(self, request: web.Request) -> web.Response:
+        self._key(request)
+        return web.json_response(
+            {"projects": [asdict(v) for v in await self.board.overview()]}
+        )
+
     async def snapshot(self, request: web.Request) -> web.Response:
-        tickets = await self.board.port.list("ticket", ())
-        epics = await self.board.port.list("epic", ())
+        key = self._key(request)
+        projects = await self.board.projects()
+        selected = await self.board.select(key, projects)
+        tickets = await selected.documents("ticket")
+        epics = await selected.documents("epic")
         return web.json_response(
             {
                 "project": self.project,
+                "board": key,
+                "projects": [asdict(v) for v in projects],
+                "projectsEnabled": self.board.journal.projects_enabled,
                 "tickets": [asdict(v) for v in tickets],
                 "epics": [asdict(v) for v in epics],
             }
+        )
+
+    async def create_project(self, request: web.Request) -> web.Response:
+        row = await _payload(request, {"requestId", "key", "title"})
+        key = self._request_id(request, row)
+        fields = ProjectFields(
+            project_key(row["key"]), text(row["title"], "project title", 100)
+        )
+        origin = self._key(request)
+        return await self._mutate(
+            lambda: self.board.create_project(fields, key, origin=origin)
         )
 
     async def document(self, request: web.Request) -> web.Response:
@@ -331,10 +366,9 @@ class WebUI:
         }:
             raise ValueError("Unsupported document read")
         resource = identity(request.match_info["resource"])
-        document = (
-            await self.board.port.editable(kind, resource)
-            if request.query.get("body") == "1"
-            else await self.board.port.get(kind, resource)
+        selected = await self.board.select(self._key(request))
+        document = await selected.document(
+            kind, resource, editable=request.query.get("body") == "1"
         )
         return web.json_response(asdict(document))
 
@@ -359,14 +393,16 @@ class WebUI:
         kind = choice(row["kind"], RECORD_KINDS, "document kind")
         if not isinstance(row["body"], str):
             raise ValueError("Expected Markdown body")
+        board = await self.board.select(self._key(request))
         intent = Intent(
             "create",
             kind,
             key,
             _fields(kind, row["fields"]),
             body=body_text(row["body"]),
+            project_key=board.key,
         )
-        return await self._mutate(lambda: self.board.submit(intent))
+        return await self._mutate(lambda: board.submit(intent))
 
     async def update(self, request: web.Request) -> web.Response:
         row = await _payload(
@@ -382,8 +418,9 @@ class WebUI:
             raise ValueError("Expected Markdown body or null")
         if body is not None:
             body_text(body)
+        board = await self.board.select(self._key(request))
         return await self._mutate(
-            lambda: self.board.update(kind, resource, expected, key, fields, body)
+            lambda: board.update(kind, resource, expected, key, fields, body)
         )
 
     async def epics(self, request: web.Request) -> web.Response:
@@ -394,8 +431,9 @@ class WebUI:
         resource = identity(request.match_info["resource"])
         expected = identity(row["expectedRevision"])
         selected = tuple(identity(value) for value in _strings(row["epics"]))
+        board = await self.board.select(self._key(request))
         return await self._mutate(
-            lambda: self.board.set_epics(
+            lambda: board.set_epics(
                 resource,
                 expected,
                 key,
@@ -412,8 +450,9 @@ class WebUI:
         resource = identity(request.match_info["resource"])
         expected = identity(row["expectedRevision"])
         selected = _strings(row["tags"])
+        board = await self.board.select(self._key(request))
         return await self._mutate(
-            lambda: self.board.set_topics(
+            lambda: board.set_topics(
                 resource,
                 expected,
                 key,
@@ -427,7 +466,8 @@ class WebUI:
         key = self._request_id(request, row)
         if identity(request.match_info["request_id"]) != key:
             raise ValueError("Recovery identity differs")
-        return await self._mutate(lambda: self.board.recover(key))
+        board = await self.board.select(self._key(request))
+        return await self._mutate(lambda: board.recover(key))
 
 
 async def serve(board: Board, config: Configuration, options: WebOptions) -> None:

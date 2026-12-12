@@ -2,7 +2,7 @@
 
 A separate, small agile Application using the public Plowshare Python SDK. The
 package provides a deterministic CLI, a web board and shared Application actions.
-Tickets and epics live in Plowshare Information; local files hold configuration
+Projects, tickets and epics live in Plowshare Information. Local files hold configuration
 and exact request intents, never a second ticket store.
 
 Excalibur is the app's name. The `excalibur` command is an alias for
@@ -12,6 +12,13 @@ to run this app independently of the Plowshare server.
 The earlier `furrow` alias and Docker installation identifiers remain compatible;
 changing the displayed product name does not rename a live project or invalidate
 its private journal binding.
+
+## Start here for coding agents
+
+Run `excalibur howto` or open the [agent walkthrough](src/plowshare_agile/HOWTO.md).
+It covers choosing a project, finding work, creating and linking tickets,
+verifying edits and recovering a lost reply. For exact arguments use
+`excalibur ticket move --help` or the corresponding command and action.
 
 ## Install and configure
 
@@ -32,10 +39,11 @@ contains a root manifest and the companion `agile-board` agent skill. Obtain
 installed assets using `importlib.resources.files('plowshare_agile')`; source
 assets are under `src/plowshare_agile/`. Do not put credentials into the manifest.
 
-A project Manager registers and activates both supplied schemas through public
+A project Manager registers and activates the supplied schemas through public
 `information.types.version.create` and `information.types.activate`. Print each
-schema with `plowshare-agile schema ticket` or `plowshare-agile schema epic`.
-Use slugs `agile-ticket` and `agile-epic`. Record their returned type/version UUIDs.
+schema with `excalibur schema ticket`, `excalibur schema epic` and
+`excalibur schema project`. Use slugs `agile-ticket`, `agile-epic` and
+`agile-project`. Record their returned type/version UUIDs.
 This explicit setup does not add an Application schema-installer contract.
 
 Copy the bundled `config.example.toml` to a private location and fill every value. The origin,
@@ -56,9 +64,62 @@ its command line, logs it, logs in through HTTP, or silently selects a local ser
 availability and current authority themselves; admission and schema assignment
 remain server-authorized and may be disabled even when reads succeed.
 
+## Working on several projects
+
+The TOML `project` selects the Plowshare workspace. Inside it, each Excalibur
+project has its own ticket board, backlog and epics. All boards share that
+workspace's membership, document authority and maintainer login. Use separate
+Plowshare deployments of the Application for separate access policies.
+
+**Upgrade an existing board.** Upgrade the web app and every CLI together.
+Older clients cannot distinguish named boards. Existing documents, request IDs
+and pending receipts stay on **Default** without a migration. To enable named
+boards, register and activate just the new `agile-project` schema in the same
+workspace, set both `project_type` and `project_version` in the private TOML,
+and restart the app. Keep the original ticket and epic IDs. Omitting both new
+settings preserves single-board operation. Do not drop the settings after
+creating projects. A client without the schema rejects named records.
+
+In the web app use **+** beside the project selector or **Projects → New
+project**. Check the suggested key before saving. Open **Projects** to compare
+ticket counts by status, completion and epic counts, then **Open board** to
+switch. Switching clears filters and asks before discarding edits. A pending
+save must be checked before switching.
+
+```sh
+excalibur --config "$AGILE_CONFIG" project create --key compiler --title "Compiler" --request-id "$PROJECT_REQUEST_ID"
+excalibur --config "$AGILE_CONFIG" projects list
+excalibur --config "$AGILE_CONFIG" --project compiler epic create --title "Faster builds" --body-file goal.md --request-id "$EPIC_REQUEST_ID"
+excalibur --config "$AGILE_CONFIG" --project compiler ticket create --title "Measure build time" --body-file ticket.md --request-id "$TICKET_REQUEST_ID"
+excalibur --config "$AGILE_CONFIG" --project compiler tickets list
+excalibur --config "$AGILE_CONFIG" projects overview
+```
+
+Use a separate fresh UUID for each create. Keys are permanent and unique in
+the workspace. Use 1–48 lowercase ASCII letters, digits or single hyphens
+between words, starting with a letter. The key `default` is reserved.
+Place `--project KEY` before the command on each invocation, including
+`request show` and `request recover`. Use the original selection for recovery,
+even for project creation. Omission selects Default. There is no global current
+board that another shell or browser tab can change.
+
+Projects are typed documents named `agile-project/<key>.md`. New tickets and
+epics on named boards use `agile-project/<key>/<kind>/<request UUID>.md`.
+The immutable source name keeps membership stable through revisions and tag
+changes. A ticket can belong to several epics on its own board. The application
+checks membership again for direct reads, edits and epic selection.
+
+There is space for 50 named projects plus Default. Each board supports up to
+100 tickets and 20 epics, with workspace projections bounded at 2,000 tickets
+and 400 epics. The single-maintainer app checks counts before creating records
+in multi-project mode. Avoid concurrent independent writers at the limits,
+since a count check and admission are separate operations. Duplicate project
+keys use a unique source name and typed create with no expected revision, so a
+concurrent duplicate cannot replace the original project.
+
 ## Commands
 
-Commands write JSON to stdout and errors to stderr. Exit codes are 0 for success,
+Data commands write JSON to stdout and errors to stderr. Help and howto print text. Exit codes are 0 for success,
 2 for input/response/local-file errors, 3 for a server refusal, 4 for a transport
 failure and 130 for interruption. An admission response is not proof that source
 processing or an investigation has completed.
@@ -81,8 +142,8 @@ variables above are placeholders, not a sequence that reuses one request ID.
 `ticket update` replaces the complete six-field metadata object; use the schema
 or the `fields` object returned by show. Reopening is a move to any other status.
 Add `--body-file` to that command to replace original Markdown through the same
-shared body-revision action used by the web UI. Supply original Markdown, not a
-copy of extracted text from `show --body`.
+shared body-revision action used by the web UI. Use `ticket show "$TICKET_ID" --markdown` to read original Markdown in `body`.
+The same option works for `epic show`. Use `--body` only for extracted text.
 
 `set-epics` replaces the ticket's epic set and preserves its topic tags. Repeat
 `--epic` for intersections; omit it to clear membership. `set-tags` replaces
@@ -146,7 +207,7 @@ The safe Markdown reader is bundled from the public SDK grammar; installed users
 need no Node runtime or CDN. Rebuild it with `node scripts/build_web.mjs` from
 this package's directory after changing its source or the matching SDK grammar.
 
-The browser retains only the outstanding request identity in local storage before
+The browser retains the outstanding request identity and its board key in local storage before
 submission, while the private server journal retains its exact payload. A lost or
 unreadable reply blocks further saves until **Check saved request** explicitly
 recovers that same request. A stale-revision refusal preserves the draft for review;
@@ -210,7 +271,7 @@ rough request, finding related tickets, investigating a selected bug and returni
 evidence with a proposed resolution. Keep human decisions distinct from model
 suggestions and link exact input revisions and durable run receipts.
 
-The included skill describes the first CLI. Plowshare-native model tools still
+The included skill points agents to the CLI walkthrough. Plowshare-native model tools still
 exclude owner-authored tag controls: do not evade that policy with a shared
 credential. A future Work on ticket action should use a granted server-owned
 orchestration. This package starts no agent, model or schedule automatically.

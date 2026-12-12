@@ -35,16 +35,23 @@ from plowshare.contracts import (
 
 from .journal import Intent
 from .model import (
+    BOARD_LIMITS,
+    DEFAULT_PROJECT,
     MAX_BODY,
+    WORKSPACE_LIMITS,
     Configuration,
     Document,
     EpicFields,
+    ProjectFields,
     TicketFields,
     body_text,
     identity,
+    project_key,
 )
 
 T = TypeVar("T")
+Fields = TicketFields | EpicFields | ProjectFields
+PROJECT_ROOT = "agile-project/"
 
 
 class SdkConnection(Protocol):
@@ -53,8 +60,13 @@ class SdkConnection(Protocol):
 
 class BoardPort(Protocol):
     async def check(self, *, writing: bool = False) -> None: ...
-    async def list(self, kind: str, tags: tuple[str, ...]) -> tuple[Document, ...]: ...
-    async def validate_epics(self, resources: tuple[str, ...]) -> None: ...
+    async def list(self, kind: str, tags: tuple[str, ...]) -> tuple[Document, ...]:
+        """Return the complete bounded selection across the configured workspace."""
+        ...
+
+    async def validate_epics(
+        self, resources: tuple[str, ...], project_key: str = DEFAULT_PROJECT
+    ) -> None: ...
     async def get(
         self,
         kind: str,
@@ -76,7 +88,9 @@ class MutationResult:
     operation: str
 
 
-def metadata(fields: TicketFields | EpicFields) -> Mapping[str, SchemaObjectEntry]:
+def metadata(fields: Fields) -> Mapping[str, SchemaObjectEntry]:
+    if isinstance(fields, ProjectFields):
+        return {"key": fields.key, "title": fields.title}
     if isinstance(fields, EpicFields):
         return {"title": fields.title}
     return {
@@ -87,6 +101,37 @@ def metadata(fields: TicketFields | EpicFields) -> Mapping[str, SchemaObjectEntr
         "assignee": fields.assignee,
         "iteration": fields.iteration,
     }
+
+
+def _upload_name(intent: Intent) -> str:
+    # A source name identifies a resource across immutable revisions. A typed
+    # create without expectedRevision cannot replace a concurrent same-key create.
+    if isinstance(intent.fields, ProjectFields):
+        return f"{PROJECT_ROOT}{intent.fields.key}.md"
+    if intent.project_key == DEFAULT_PROJECT:
+        return f"agile-{intent.kind}/{intent.request_id}.md"
+    return f"{PROJECT_ROOT}{intent.project_key}/{intent.kind}/{intent.request_id}.md"
+
+
+def _membership(source: str, kind: str, fields: Fields) -> str:
+    """Resolve immutable planning membership independently of mutable topic tags."""
+    if isinstance(fields, ProjectFields):
+        if source != f"{PROJECT_ROOT}{fields.key}.md":
+            raise ValueError("Project key differs from its source name")
+        return fields.key
+    if not source.startswith(PROJECT_ROOT):
+        # Preserve pre-project typed documents, including imported work.
+        return DEFAULT_PROJECT
+    parts = source.removeprefix(PROJECT_ROOT).split("/")
+    if (
+        len(parts) != 3
+        or parts[0] == DEFAULT_PROJECT
+        or parts[1] != kind
+        or not parts[2].endswith(".md")
+    ):
+        raise ValueError("Invalid project document source name")
+    identity(parts[2][:-3])
+    return project_key(parts[0])
 
 
 class SdkBoardPort:
@@ -119,9 +164,7 @@ class SdkBoardPort:
         identity(entry.resource)
         identity(entry.revision)
 
-    async def _read_fields(
-        self, kind: str, entry: CurrentDocumentDto
-    ) -> TicketFields | EpicFields:
+    async def _read_fields(self, kind: str, entry: CurrentDocumentDto) -> Fields:
         content = (
             await self.client.request(
                 InformationContentGetRequest(
@@ -140,7 +183,7 @@ class SdkBoardPort:
 
     def _decode_fields(
         self, kind: str, binding: InformationContentBindingDto
-    ) -> TicketFields | EpicFields:
+    ) -> Fields:
         return self._decode_metadata(
             kind, binding.contract.type_, binding.contract.slug, binding.metadata
         )
@@ -151,9 +194,11 @@ class SdkBoardPort:
         type_id: str,
         slug: str,
         values: Mapping[str, SchemaObjectEntry],
-    ) -> TicketFields | EpicFields:
+    ) -> Fields:
         if type_id != self.config.type_id(kind) or slug != "agile-" + kind:
             raise ValueError("Document does not have the configured Application type")
+        if kind == "project":
+            return ProjectFields.decode(values)
         return (
             TicketFields.decode(values)
             if kind == "ticket"
@@ -161,43 +206,50 @@ class SdkBoardPort:
         )
 
     def _projected_document(self, kind: str, entry: CurrentDocumentDto) -> Document:
-        self._entry(entry)
         binding = entry.content_metadata
         if not isinstance(binding, InformationContentMetadataDto):
             raise ValueError(
                 "The server omitted the requested typed metadata projection"
             )
+        fields = self._decode_metadata(
+            kind, binding.type_.type_, binding.type_.slug, binding.metadata
+        )
+        return self._document(kind, entry, fields)
+
+    def _document(
+        self,
+        kind: str,
+        entry: CurrentDocumentDto,
+        fields: Fields,
+        body: str | None = None,
+    ) -> Document:
+        key = _membership(entry.source_name, kind, fields)
+        if key != DEFAULT_PROJECT and self.config.project_type is None:
+            raise ValueError("Configure the project schema to read project documents")
         return Document(
             entry.resource,
             entry.revision,
             entry.owner,
             entry.tags,
-            self._decode_metadata(
-                kind, binding.type_.type_, binding.type_.slug, binding.metadata
-            ),
-            tags_version=entry.tags_version
-            if isinstance(entry.tags_version, int)
-            else None,
-        )
-
-    async def _document(self, kind: str, entry: CurrentDocumentDto) -> Document:
-        self._entry(entry)
-        fields = await self._read_fields(kind, entry)
-        return Document(
-            identity(entry.resource),
-            identity(entry.revision),
-            entry.owner,
-            entry.tags,
             fields,
+            body,
             tags_version=entry.tags_version
             if isinstance(entry.tags_version, int)
             else None,
+            project_key=key,
         )
 
     async def _entries(
         self, kind: str, tags: tuple[str, ...]
     ) -> tuple[CurrentDocumentDto, ...]:
-        maximum = 100 if kind == "ticket" else 20
+        type_id = self.config.type_id(kind)
+        # Fetch each projected page once for all boards. Board applies the
+        # smaller per-project bounds after partitioning the selected documents.
+        maximum = (
+            WORKSPACE_LIMITS[kind]
+            if self.config.project_type is not None
+            else BOARD_LIMITS[kind]
+        )
         entries: list[CurrentDocumentDto] = []
         # Fetch one more than capacity to prove completeness, including the exact
         # full-page boundary. Never count historical revisions as board entries.
@@ -208,9 +260,7 @@ class SdkBoardPort:
                     InformationDocumentsListRequest(
                         scope=self.scope,
                         view="content-types-v1",
-                        filter=InformationFilterDto(
-                            content_type=self.config.type_id(kind), tags=tags
-                        ),
+                        filter=InformationFilterDto(content_type=type_id, tags=tags),
                         limit=limit,
                         offset=len(entries),
                         projection="metadata-v1",
@@ -230,7 +280,7 @@ class SdkBoardPort:
             entries.extend(page.documents)
             if len(entries) > maximum:
                 raise ValueError(
-                    f"Board exceeds the {maximum}-{kind} limit; narrow the selection"
+                    f"Workspace exceeds the {maximum}-{kind} limit; narrow the selection"
                 )
             if len(page.documents) < limit:
                 break
@@ -241,10 +291,14 @@ class SdkBoardPort:
         return tuple(entries)
 
     async def list(self, kind: str, tags: tuple[str, ...]) -> tuple[Document, ...]:
+        if kind == "project" and self.config.project_type is None:
+            return ()
         entries = await self._entries(kind, tags)
         return tuple(self._projected_document(kind, entry) for entry in entries)
 
-    async def validate_epics(self, resources: tuple[str, ...]) -> None:
+    async def validate_epics(
+        self, resources: tuple[str, ...], project_key: str = DEFAULT_PROJECT
+    ) -> None:
         """Validate one selected set without per-epic current-head requests."""
         requested = tuple(identity(resource) for resource in resources)
         if len(set(requested)) != len(requested):
@@ -255,7 +309,11 @@ class SdkBoardPort:
         if any(resource not in entries for resource in requested):
             raise ValueError("An epic is unavailable")
         for resource in requested:
-            self._projected_document("epic", entries[resource])
+            if (
+                self._projected_document("epic", entries[resource]).project_key
+                != project_key
+            ):
+                raise ValueError("An epic is unavailable in this project")
 
     async def _select(
         self, resource: str, revision: str | None = None
@@ -295,7 +353,7 @@ class SdkBoardPort:
         body: bool = False,
     ) -> Document:
         entry = await self._select(resource, revision)
-        document = await self._document(kind, entry)
+        document = self._document(kind, entry, await self._read_fields(kind, entry))
         if not body:
             return document
         parts: list[str] = []
@@ -350,6 +408,7 @@ class SdkBoardPort:
             source.representation != "original_markdown"
             or source.sidecar.resource != entry.resource
             or source.sidecar.revision != entry.revision
+            or source.sidecar.source_name != entry.source_name
             or hashlib.sha256(source.markdown.encode("utf-8")).hexdigest()
             != source.text_hash
         ):
@@ -361,19 +420,16 @@ class SdkBoardPort:
             raise ValueError("Original Markdown has no typed binding")
         # The public readable projection already includes this exact revision's
         # binding; do not fetch content.get merely to discard duplicate fields.
-        return Document(
-            entry.resource,
-            entry.revision,
-            entry.owner,
-            entry.tags,
+        return self._document(
+            kind,
+            entry,
             self._decode_fields(kind, binding),
             body_text(source.markdown),
-            tags_version=entry.tags_version
-            if isinstance(entry.tags_version, int)
-            else None,
         )
 
     async def submit(self, intent: Intent) -> MutationResult:
+        if intent.project_key != DEFAULT_PROJECT and self.config.project_type is None:
+            raise ValueError("Configure the project schema to write project documents")
         if intent.action == "create":
             contract = (
                 await self.client.request(
@@ -400,7 +456,7 @@ class SdkBoardPort:
                     scope=self.scope,
                     view="content-types-v1",
                     request_id=intent.request_id,
-                    name=f"agile-{intent.kind}/{intent.request_id}.md",
+                    name=_upload_name(intent),
                     text=intent.body,
                     typing=InformationAcquirePayloadDtoTypingVariant1Dto(
                         mode="set",

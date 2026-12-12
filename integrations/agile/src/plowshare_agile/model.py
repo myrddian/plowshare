@@ -15,6 +15,11 @@ STATUSES = ("backlog", "ready", "in-progress", "done")
 KINDS = ("feature", "bug", "chore")
 PRIORITIES = ("low", "normal", "high")
 RECORD_KINDS = ("ticket", "epic")
+ALL_KINDS = (*RECORD_KINDS, "project")
+DEFAULT_PROJECT = "default"
+MAX_PROJECTS = 50
+BOARD_LIMITS = {"ticket": 100, "epic": 20}
+WORKSPACE_LIMITS = {"ticket": 2000, "epic": 400, "project": MAX_PROJECTS}
 MAX_BODY = 16384
 
 
@@ -88,6 +93,36 @@ def tags(values: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(sorted(values))
 
 
+def project_key(value: object) -> str:
+    """Stable Excalibur key, never a Plowshare scope or a filesystem path."""
+    key = text(value, "project key", 48)
+    if not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", key):
+        raise ValueError(
+            "Use a lowercase project key starting with a letter and single hyphens between words"
+        )
+    return key
+
+
+@dataclass(frozen=True)
+class ProjectFields:
+    key: str
+    title: str
+
+    def __post_init__(self) -> None:
+        if project_key(self.key) == DEFAULT_PROJECT:
+            raise ValueError("The default project key is reserved")
+        if text(self.title, "project title", 100) != self.title.strip():
+            raise ValueError("Trim the project title")
+
+    @classmethod
+    def decode(cls, value: Mapping[str, object]) -> ProjectFields:
+        if set(value) != {"key", "title"}:
+            raise ValueError("Invalid project metadata")
+        return cls(
+            project_key(value["key"]), text(value["title"], "project title", 100)
+        )
+
+
 @dataclass(frozen=True)
 class TicketFields:
     title: str
@@ -152,9 +187,10 @@ class Document:
     revision: str
     owner: str
     tags: tuple[str, ...]
-    fields: TicketFields | EpicFields
+    fields: TicketFields | EpicFields | ProjectFields
     body: str | None = None
     tags_version: int | None = None
+    project_key: str = DEFAULT_PROJECT
 
 
 @dataclass(frozen=True)
@@ -167,6 +203,8 @@ class Configuration:
     ticket_version: str
     epic_type: str
     epic_version: str
+    project_type: str | None = None
+    project_version: str | None = None
 
     def __post_init__(self) -> None:
         url = urlsplit(self.origin)
@@ -191,6 +229,11 @@ class Configuration:
             self.epic_version,
         ):
             identity(value)
+        if self.project_type is not None or self.project_version is not None:
+            identity(self.project_type)
+            identity(self.project_version)
+            if self.project_type in (self.ticket_type, self.epic_type):
+                raise ValueError("Project type must be distinct")
         if self.ticket_type == self.epic_type:
             raise ValueError("Ticket and epic types must be distinct")
 
@@ -208,7 +251,10 @@ class Configuration:
             "epic_type",
             "epic_version",
         }
-        row = object_fields(tomllib.loads(path.read_text(encoding="utf-8")), fields)
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        if "project_type" in data or "project_version" in data:
+            fields.update(("project_type", "project_version"))
+        row = object_fields(data, fields)
         values = {key: text(value, key, 4096) for key, value in row.items()}
         return cls(
             origin=values["origin"],
@@ -221,12 +267,26 @@ class Configuration:
             ticket_version=identity(values["ticket_version"]),
             epic_type=identity(values["epic_type"]),
             epic_version=identity(values["epic_version"]),
+            project_type=values.get("project_type"),
+            project_version=values.get("project_version"),
         )
 
     def type_id(self, kind: str) -> str:
-        choice(kind, RECORD_KINDS, "document kind")
+        choice(kind, ALL_KINDS, "document kind")
+        if kind == "project":
+            if self.project_type is None:
+                raise ValueError(
+                    "Configure the agile-project schema to enable projects"
+                )
+            return self.project_type
         return self.ticket_type if kind == "ticket" else self.epic_type
 
     def version_id(self, kind: str) -> str:
-        choice(kind, RECORD_KINDS, "document kind")
+        choice(kind, ALL_KINDS, "document kind")
+        if kind == "project":
+            if self.project_version is None:
+                raise ValueError(
+                    "Configure the agile-project schema to enable projects"
+                )
+            return self.project_version
         return self.ticket_version if kind == "ticket" else self.epic_version

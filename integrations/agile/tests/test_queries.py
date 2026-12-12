@@ -322,7 +322,9 @@ class QueryTests(unittest.IsolatedAsyncioTestCase):
         board = Board(port, Journal(self.config, "fixture-bearer"))
         order: list[str] = []
 
-        async def validate(resources: tuple[str, ...]) -> None:
+        async def validate(
+            resources: tuple[str, ...], project_key: str = "default"
+        ) -> None:
             order.append("epics")
 
         original_get = port.get

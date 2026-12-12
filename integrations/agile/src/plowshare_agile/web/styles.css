@@ -217,6 +217,7 @@ h3 {
   position: sticky;
   top: 0;
   height: 100vh;
+  overflow-y: auto;
 }
 .brand {
   display: flex;
@@ -251,6 +252,89 @@ h3 {
   border-radius: 50%;
   background: #76a783;
   flex-shrink: 0;
+}
+.project-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 12px;
+}
+.project-picker label {
+  grid-column: 1 / -1;
+  font-size: 10px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+.project-picker select {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 9px 7px;
+  text-overflow: ellipsis;
+}
+.project-setup {
+  font-size: 11px;
+  line-height: 1.6;
+  color: #59665d;
+}
+.projects-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 285px), 1fr));
+  gap: 18px;
+  padding: 25px 0;
+  border-top: 1px solid var(--border);
+}
+.project-card {
+  display: flex;
+  flex-direction: column;
+}
+.project-card h2,
+.project-card p,
+#pageTitle {
+  overflow-wrap: anywhere;
+}
+.project-card h2 {
+  font-size: 19px;
+  margin-bottom: auto;
+}
+.project-card .muted {
+  margin: 20px 0 9px;
+}
+.project-counts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  font-size: 11px;
+  margin-top: 20px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border);
+}
+.project-counts div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.project-counts strong {
+  margin-left: auto;
+}
+.project-card .epic-footer {
+  margin-top: 12px;
+}
+.project-card .text-button {
+  font-weight: 600;
+}
+#projectDialog {
+  width: min(430px, 94vw);
+}
+#projectForm p,
+#projectForm h2 {
+  margin: 0;
+}
+#projectForm .muted {
+  font-size: 13px;
+}
+#projectForm #keyHint {
+  margin-top: -10px;
 }
 nav {
   display: grid;
@@ -726,6 +810,22 @@ input[type='checkbox'] {
   height: 5px;
   accent-color: #7b9d66;
 }
+.project-card progress {
+  appearance: none;
+  border: 0;
+  border-radius: 4px;
+  background: #e6ede4;
+  overflow: hidden;
+}
+.project-card progress::-webkit-progress-bar {
+  background: #e6ede4;
+}
+.project-card progress::-webkit-progress-value {
+  background: #538264;
+}
+.project-card progress::-moz-progress-bar {
+  background: #538264;
+}
 .epic-footer {
   display: flex;
   justify-content: space-between;
@@ -896,7 +996,8 @@ dialog::backdrop {
 .dialog-top .eyebrow {
   margin: 0;
 }
-#createForm {
+#createForm,
+#projectForm {
   display: grid;
   gap: 18px;
 }
@@ -968,12 +1069,22 @@ dialog::backdrop {
   }
   nav {
     display: flex;
-    gap: 10px;
-    margin: 16px 0 0;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 0;
+  }
+  .project-picker {
+    margin-top: 14px;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .project-picker label {
+    grid-column: auto;
+    margin-right: 6px;
   }
   .nav-item {
     width: auto;
-    padding: 9px 14px;
+    padding: 9px;
+    gap: 5px;
   }
   .epic-filters {
     display: flex;
