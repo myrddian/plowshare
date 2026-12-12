@@ -221,8 +221,11 @@ class WebUI:
                     status=503,
                 )
             except web.HTTPException as error:
+                # A rejected recovery tells us nothing about the original write.
+                # Keep its identity without probing the journal before authentication.
+                recovering = request.match_info.route.name == "recover"
                 response = web.json_response(
-                    {"error": error.reason, "pending": False}, status=error.status
+                    {"error": error.reason, "pending": recovering}, status=error.status
                 )
             response.headers.update(
                 {
@@ -255,7 +258,9 @@ class WebUI:
                 web.post("/api/documents/{kind}/{resource}", self.update),
                 web.post("/api/tickets/{resource}/epics", self.epics),
                 web.post("/api/tickets/{resource}/tags", self.topics),
-                web.post("/api/requests/{request_id}/recover", self.recover),
+                web.post(
+                    "/api/requests/{request_id}/recover", self.recover, name="recover"
+                ),
             ]
         )
         return app

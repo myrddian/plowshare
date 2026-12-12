@@ -441,6 +441,50 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/api/projects/overview")
         self.assertEqual((await response.json())["projects"][1]["backlog"], 1)
 
+    async def test_recovery_survives_expired_session_and_stale_csrf(self) -> None:
+        await self.login()
+        request = uid(87)
+        original_headers = self.headers(request)
+        self.port.error = TransportError(Delivery.UNKNOWN, "lost reply")
+        interrupted = await self.client.post(
+            "/api/documents/ticket/" + uid(10),
+            headers=original_headers,
+            json={
+                "requestId": request,
+                "expectedRevision": uid(1010),
+                "fields": asdict(TicketFields("Draft")),
+                "body": None,
+            },
+        )
+        self.assertTrue((await interrupted.json())["pending"])
+        self.port.error = None
+        self.ui.sessions.clear()
+        path = "/api/requests/" + request + "/recover"
+        payload = {"requestId": request}
+        with patch.object(self.journal, "read") as read:
+            expired = await self.client.post(
+                path, headers=original_headers, json=payload
+            )
+            self.assertEqual(expired.status, 401)
+            self.assertTrue((await expired.json())["pending"])
+            fresh = await self.client.post(
+                "/api/documents", headers=self.headers(uid(88)), json={}
+            )
+            self.assertEqual(fresh.status, 401)
+            self.assertFalse((await fresh.json())["pending"])
+            await self.login()
+            stale = await self.client.post(path, headers=original_headers, json=payload)
+            self.assertEqual(stale.status, 403)
+            self.assertTrue((await stale.json())["pending"])
+            read.assert_not_called()
+        self.assertEqual(len(self.port.calls), 1)
+        recovered = await self.client.post(
+            path, headers=self.headers(request), json=payload
+        )
+        self.assertEqual(recovered.status, 200)
+        self.assertEqual(self.journal.read(request)[1], "confirmed")
+        self.assertEqual(self.port.calls, [self.port.calls[0]] * 2)
+
     async def test_sign_out_invalidates_the_session(self) -> None:
         await self.login()
         response = await self.client.delete(
